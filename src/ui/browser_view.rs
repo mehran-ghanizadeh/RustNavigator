@@ -1,0 +1,2685 @@
+use crate::core::models::{
+    AppSettings, BookmarkEntry, DownloadRecord, DownloadState, HistoryEntry, IpProxyType,
+    ProxyMode, TabLayout, ThemeMode, UiDensity, WebFontRule,
+};
+use crate::core::services::{
+    ensure_fonts_seeded, fetch_favicon_base64, BookmarksService, DownloadsService, HistoryService,
+    SettingsService,
+};
+use crate::core::storage::StoragePaths;
+use crate::core::tab_strip::{
+    clamp_rail_width, item_extent, max_offset, HORIZONTAL_TAB_MAX, HORIZONTAL_TAB_MIN,
+};
+use crate::core::url_helper::{extract_host, resolve_input};
+use crate::core::web_fonts::{normalize_host, BUNDLED_FONTS};
+use crate::platform::theme::{is_valid_hex_color, ThemePalette};
+use crate::platform::ipc::{EmbedConfig, IpcClient, IpcCommand, IpcOutbound};
+use crate::platform::{dpapi, win32};
+use crate::ui::icons::{
+    svg_icon, ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_CHEVRON_DOWN, ICON_COPY,
+    ICON_CORNER_DOWN_LEFT, ICON_GLOBE, ICON_HOME, ICON_MINUS, ICON_MORE_VERTICAL, ICON_PLUS,
+    ICON_ROTATE_CW, ICON_SETTINGS, ICON_SQUARE, ICON_STAR, ICON_STAR_FILLED, ICON_X,
+};
+use crate::ui::settings_view::render_settings_page;
+use crate::ui::text_input::{TextInput, TextInputEvent};
+use crate::webview::manager::{WebViewEvent, WebViewManager, WebViewShortcut};
+use base64::Engine as _;
+use chrono::Utc;
+use crossbeam_channel::{unbounded, Receiver};
+use gpui::prelude::*;
+use gpui::{
+    actions, div, px, rgba, Context, Entity, FocusHandle, Focusable, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Render, ScrollEvent, SharedString, Window, WindowControlArea,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+actions!(
+    browser,
+    [ReloadPage, FocusAddressBar, ReopenClosedTab, NewTab, CloseTab]
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    General,
+    Appearance,
+    Fonts,
+    Proxy,
+    Downloads,
+    History,
+}
+
+fn decode_image_from_bytes(bytes: Vec<u8>) -> Option<Arc<gpui::Image>> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let fmt = if bytes.starts_with(b"\x89PNG") {
+        gpui::ImageFormat::Png
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        gpui::ImageFormat::Jpeg
+    } else if bytes.starts_with(b"GIF8") {
+        gpui::ImageFormat::Gif
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        gpui::ImageFormat::Webp
+    } else if bytes.starts_with(b"BM") {
+        gpui::ImageFormat::Bmp
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        gpui::ImageFormat::Ico
+    } else {
+        gpui::ImageFormat::Png
+    };
+    Some(Arc::new(gpui::Image::from_bytes(fmt, bytes)))
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserTab {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+    pub is_settings: bool,
+    pub is_loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub favicon_uri: Option<String>,
+    pub favicon_png: Option<Vec<u8>>,
+    pub favicon_img: Option<Arc<gpui::Image>>,
+    pub pending_http_fallback: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClosedTabEntry {
+    pub title: String,
+    pub url: String,
+}
+
+const TITLE_PNG: &[u8] = include_bytes!("../../assets/title_32.png");
+const MAX_CLOSED_TABS: usize = 15;
+const TAB_ACCENT_LINE_H: f32 = 2.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct DensityMetrics {
+    pub titlebar_h: f32,
+    pub tabstrip_h: f32,
+    pub htab_h: f32,
+    pub tabstrip_btn: f32,
+    pub tabstrip_icon: f32,
+    pub vtab_h: f32,
+    pub tab_font: f32,
+    pub tab_icon: f32,
+    pub toolbar_h: f32,
+    pub toolbar_btn: f32,
+    pub toolbar_icon: f32,
+    pub addr_h: f32,
+    pub toolbar_gap: f32,
+    pub toolbar_px: f32,
+    pub bookmarks_h: f32,
+}
+
+impl DensityMetrics {
+    pub fn for_density(density: UiDensity) -> Self {
+        match density {
+            UiDensity::Compact => Self {
+                titlebar_h: 28.0,
+                tabstrip_h: 27.0,
+                htab_h: 24.0,
+                tabstrip_btn: 22.0,
+                tabstrip_icon: 14.5,
+                vtab_h: 26.0,
+                tab_font: 11.5,
+                tab_icon: 13.0,
+                toolbar_h: 32.0,
+                toolbar_btn: 26.0,
+                toolbar_icon: 15.5,
+                addr_h: 24.0,
+                toolbar_gap: 4.0,
+                toolbar_px: 6.0,
+                bookmarks_h: 26.0,
+            },
+            UiDensity::Comfort => Self {
+                titlebar_h: 30.0,
+                tabstrip_h: 34.0,
+                htab_h: 30.0,
+                tabstrip_btn: 26.0,
+                tabstrip_icon: 16.0,
+                vtab_h: 32.0,
+                tab_font: 12.5,
+                tab_icon: 14.5,
+                toolbar_h: 40.0,
+                toolbar_btn: 30.0,
+                toolbar_icon: 17.5,
+                addr_h: 28.0,
+                toolbar_gap: 6.0,
+                toolbar_px: 10.0,
+                bookmarks_h: 30.0,
+            },
+        }
+    }
+}
+const SPLITTER_W: f32 = 4.0;
+
+pub struct BrowserView {
+    focus_handle: FocusHandle,
+    paths: StoragePaths,
+    settings_svc: SettingsService,
+    bookmarks_svc: BookmarksService,
+    pub(crate) history_svc: HistoryService,
+    downloads_svc: DownloadsService,
+
+    pub(crate) settings: AppSettings,
+    pub(crate) palette: ThemePalette,
+    pub(crate) tabs: Vec<BrowserTab>,
+    pub(crate) active_tab_id: Option<u64>,
+    pub(crate) next_tab_id: u64,
+    pub(crate) closed_tabs: Vec<ClosedTabEntry>,
+
+    pub(crate) bookmarks: Vec<BookmarkEntry>,
+    pub(crate) history: Vec<HistoryEntry>,
+    pub(crate) downloads: Vec<DownloadRecord>,
+    download_id_to_idx: HashMap<u64, usize>,
+
+    pub(crate) settings_section: SettingsSection,
+    pub(crate) last_browsed_host: String,
+    pub(crate) available_ui_fonts: Vec<String>,
+    pub(crate) ui_font_dropdown_open: bool,
+    pub(crate) ui_font_scroll_y: f32,
+    pending_focus_address_bar: bool,
+    pending_focus_window: bool,
+
+    tabs_menu_open: bool,
+    hamburger_open: bool,
+    addr_ctx_menu: Option<(f32, f32)>,
+    tab_pan_offset: f64,
+    dragging_splitter: bool,
+    loading_anim_start: Instant,
+    loading_anim_running: bool,
+
+    // Inputs
+    address_input: Entity<TextInput>,
+    hamburger_address_input: Entity<TextInput>,
+    pub(crate) accent_input: Entity<TextInput>,
+    pub(crate) accent_error: Option<String>,
+
+    // Proxy settings inputs
+    pub(crate) proxy_draft_mode: ProxyMode,
+    pub(crate) proxy_draft_type: IpProxyType,
+    pub(crate) proxy_host_input: Entity<TextInput>,
+    pub(crate) proxy_port_input: Entity<TextInput>,
+    pub(crate) proxy_user_input: Entity<TextInput>,
+    pub(crate) proxy_pass_input: Entity<TextInput>,
+    pub(crate) proxy_url_input: Entity<TextInput>,
+    pub(crate) proxy_url_header_input: Entity<TextInput>,
+    pub(crate) proxy_no_redirect_header_input: Entity<TextInput>,
+    pub(crate) proxy_status: String,
+
+    title_icon: Arc<gpui::Image>,
+    bookmark_favicons: HashMap<String, Arc<gpui::Image>>,
+
+    // Visual Studio VSIX embed mode + Named Pipe IPC
+    embed: EmbedConfig,
+    ipc: Option<IpcClient>,
+    own_hwnd: Option<isize>,
+    last_reported_title: String,
+
+    // Native WebView2 manager + event receiver
+    webview: Option<WebViewManager>,
+    wv_tx: Option<crossbeam_channel::Sender<WebViewEvent>>,
+    wv_rx: Receiver<WebViewEvent>,
+}
+
+impl BrowserView {
+    pub(crate) fn is_embedded(&self) -> bool {
+        self.embed.is_embedded()
+    }
+
+    pub fn new(
+        embed: EmbedConfig,
+        paths: StoragePaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        ensure_fonts_seeded(&paths.fonts_dir);
+
+        let settings_svc = SettingsService::new(&paths);
+        let bookmarks_svc = BookmarksService::new(&paths);
+        let history_svc = HistoryService::new(&paths);
+        let downloads_svc = DownloadsService::new(&paths);
+
+        let settings = settings_svc.load();
+        let palette = if embed.is_embedded() {
+            let (bg, fg, accent) = embed.vs_theme_colors();
+            ThemePalette::from_vs_theme(bg, fg, accent)
+        } else {
+            ThemePalette::resolve(settings.theme_mode(), &settings.accent_color)
+        };
+        let bookmarks = bookmarks_svc.load();
+        let history = history_svc.load();
+        let downloads = downloads_svc.load();
+
+        // Curated favorites first, then all installed system fonts
+        let curated = [
+            "Segoe UI",
+            "Open Sans",
+            "Tahoma",
+            "Arial",
+            "Calibri",
+            "Consolas",
+            "Vazirmatn",
+            "Sahel",
+            "Samim",
+            "Estedad",
+        ];
+        let mut seen = HashSet::new();
+        let mut available_ui_fonts = Vec::new();
+        for f in curated {
+            seen.insert(f.to_ascii_lowercase());
+            available_ui_fonts.push(f.to_string());
+        }
+        let mut sys_fonts = cx.text_system().all_font_names();
+        sys_fonts.sort_by_key(|s| s.to_ascii_lowercase());
+        for f in sys_fonts {
+            if !f.starts_with('.') && seen.insert(f.to_ascii_lowercase()) {
+                available_ui_fonts.push(f);
+            }
+        }
+
+        let (wv_tx, wv_rx) = unbounded();
+
+        let init_density = DensityMetrics::for_density(settings.ui_density);
+        let address_input = cx.new(|cx| {
+            TextInput::new("Search or enter address", palette, cx)
+                .with_select_all_on_focus(true)
+                .with_height(init_density.addr_h)
+        });
+        let hamburger_address_input = cx.new(|cx| {
+            TextInput::new("Search or enter address", palette, cx)
+                .with_select_all_on_focus(true)
+                .with_height(28.0)
+        });
+        let accent_input = cx.new(|cx| {
+            let mut ti = TextInput::new("#0078D4", palette, cx).with_height(26.0);
+            ti.set_value(settings.accent_color.clone(), cx);
+            ti
+        });
+
+        let proxy_host_input = cx.new(|cx| {
+            let mut ti = TextInput::new("127.0.0.1", palette, cx).with_height(26.0);
+            ti.set_value(settings.proxy.host.clone(), cx);
+            ti
+        });
+        let proxy_port_input = cx.new(|cx| {
+            let mut ti = TextInput::new("8080", palette, cx).with_height(26.0);
+            if settings.proxy.port > 0 {
+                ti.set_value(settings.proxy.port.to_string(), cx);
+            }
+            ti
+        });
+        let proxy_user_input = cx.new(|cx| {
+            let mut ti = TextInput::new("username", palette, cx).with_height(26.0);
+            ti.set_value(settings.proxy.username.clone(), cx);
+            ti
+        });
+        let proxy_pass_input = cx.new(|cx| {
+            let mut ti = TextInput::new("password", palette, cx)
+                .with_password(true)
+                .with_height(26.0);
+            let plain = dpapi::unprotect(&settings.proxy.password_protected);
+            ti.set_value(plain, cx);
+            ti
+        });
+        let proxy_url_input = cx.new(|cx| {
+            let mut ti = TextInput::new("https://proxy.example.com/", palette, cx).with_height(26.0);
+            ti.set_value(settings.proxy.url.clone(), cx);
+            ti
+        });
+        let proxy_url_header_input = cx.new(|cx| {
+            let mut ti = TextInput::new("httpflow-proxy", palette, cx).with_height(26.0);
+            ti.set_value(settings.proxy.effective_url_header_name(), cx);
+            ti
+        });
+        let proxy_no_redirect_header_input = cx.new(|cx| {
+            let mut ti = TextInput::new("httpflow-no-redirect", palette, cx).with_height(26.0);
+            ti.set_value(settings.proxy.effective_no_redirect_header_name(), cx);
+            ti
+        });
+
+        cx.subscribe(&address_input, |this, _input, ev, cx| match ev {
+            TextInputEvent::Submitted(raw) => {
+                this.navigate_input_with_mode(raw, false, cx);
+            }
+            TextInputEvent::CtrlSubmit(raw) => {
+                this.navigate_input_with_mode(raw, true, cx);
+            }
+            TextInputEvent::RightClicked { x, y } => {
+                this.addr_ctx_menu = Some((*x, *y));
+                this.tabs_menu_open = false;
+                this.hamburger_open = false;
+                this.sync_overlay_visibility();
+                cx.notify();
+            }
+            TextInputEvent::Changed(_) => {}
+        })
+        .detach();
+
+        cx.subscribe(&hamburger_address_input, |this, _input, ev, cx| match ev {
+            TextInputEvent::Submitted(raw) => {
+                this.hamburger_open = false;
+                this.sync_overlay_visibility();
+                this.navigate_input_with_mode(raw, false, cx);
+            }
+            TextInputEvent::CtrlSubmit(raw) => {
+                this.hamburger_open = false;
+                this.sync_overlay_visibility();
+                this.navigate_input_with_mode(raw, true, cx);
+            }
+            _ => {}
+        })
+        .detach();
+
+        let own_hwnd = win32::hwnd_from_window(window).map(|hwnd| {
+            win32::set_window_icon_from_resource(hwnd);
+            if let Some(parent) = embed.parent_hwnd {
+                win32::reparent_into_container(hwnd, parent);
+            }
+            hwnd.0 as isize
+        });
+        let ipc = embed.ipc_pipe.as_deref().and_then(IpcClient::connect);
+        if let Some(ref client) = ipc {
+            client.send(&IpcOutbound::Ready);
+        }
+        let title_icon = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            TITLE_PNG.to_vec(),
+        ));
+        let mut bookmark_favicons = HashMap::new();
+        for bm in &bookmarks {
+            if let Some(ref b64) = bm.icon {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                    if let Some(img) = decode_image_from_bytes(bytes) {
+                        bookmark_favicons.insert(bm.url.to_ascii_lowercase(), img);
+                    }
+                }
+            }
+        }
+
+        let home = settings.home_page.clone();
+        let proxy_draft_mode = settings.proxy.resolved_mode();
+        let proxy_draft_type = IpProxyType::from_str_lossy(&settings.proxy.r#type);
+
+        let mut view = Self {
+            focus_handle: cx.focus_handle(),
+            paths,
+            settings_svc,
+            bookmarks_svc,
+            history_svc,
+            downloads_svc,
+            settings,
+            palette,
+            tabs: Vec::new(),
+            active_tab_id: None,
+            next_tab_id: 1,
+            closed_tabs: Vec::new(),
+            bookmarks,
+            history,
+            downloads,
+            download_id_to_idx: HashMap::new(),
+            settings_section: SettingsSection::General,
+            last_browsed_host: String::new(),
+            available_ui_fonts,
+            ui_font_dropdown_open: false,
+            ui_font_scroll_y: 0.0,
+            pending_focus_address_bar: false,
+            pending_focus_window: false,
+            tabs_menu_open: false,
+            hamburger_open: false,
+            addr_ctx_menu: None,
+            tab_pan_offset: 0.0,
+            dragging_splitter: false,
+            loading_anim_start: Instant::now(),
+            loading_anim_running: false,
+            address_input,
+            hamburger_address_input,
+            accent_input,
+            accent_error: None,
+            proxy_draft_mode,
+            proxy_draft_type,
+            proxy_host_input,
+            proxy_port_input,
+            proxy_user_input,
+            proxy_pass_input,
+            proxy_url_input,
+            proxy_url_header_input,
+            proxy_no_redirect_header_input,
+            proxy_status: String::new(),
+            title_icon,
+            bookmark_favicons,
+            embed,
+            ipc,
+            own_hwnd,
+            last_reported_title: String::new(),
+            webview: None,
+            wv_tx: Some(wv_tx),
+            wv_rx,
+        };
+
+        view.open_new_tab(Some(home), true, cx);
+
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.init_webview_for_hwnd(window, cx);
+            });
+        });
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let ok = this.update(cx, |view, cx| {
+                view.drain_webview_events(cx);
+                view.drain_ipc_commands(cx);
+            });
+            if ok.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        view
+    }
+
+    fn init_webview_for_hwnd(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.webview.is_some() {
+            return;
+        }
+        let Some(tx) = self.wv_tx.take() else {
+            return;
+        };
+        if let Some(hwnd) = win32::hwnd_from_window(window) {
+            self.own_hwnd = Some(hwnd.0 as isize);
+            win32::set_window_icon_from_resource(hwnd);
+            if let Some(parent) = self.embed.parent_hwnd {
+                win32::reparent_into_container(hwnd, parent);
+            }
+            let mgr = WebViewManager::new(hwnd, self.paths.clone(), self.settings.clone(), tx);
+            let active = self.active_tab_id;
+            for tab in &self.tabs {
+                if !tab.is_settings {
+                    mgr.create_tab(tab.id, tab.url.clone(), active == Some(tab.id));
+                }
+            }
+            if let Some(aid) = active {
+                if !self.is_settings_active() {
+                    mgr.set_active_tab(Some(aid));
+                }
+            }
+            self.webview = Some(mgr);
+            self.sync_webview_bounds(window);
+            self.sync_overlay_visibility();
+            cx.notify();
+        }
+    }
+
+    fn ensure_loading_anim(&mut self, cx: &mut Context<Self>) {
+        if self.loading_anim_running || !self.tabs.iter().any(|t| t.is_loading) {
+            return;
+        }
+        self.loading_anim_running = true;
+        self.loading_anim_start = Instant::now();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(25))
+                .await;
+            let keep_going = this
+                .update(cx, |view, cx| {
+                    if view.tabs.iter().any(|t| t.is_loading) {
+                        cx.notify();
+                        true
+                    } else {
+                        view.loading_anim_running = false;
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn loading_ping_pong_pos(&self) -> f32 {
+        let elapsed = self.loading_anim_start.elapsed().as_secs_f32();
+        0.5 - 0.5 * (elapsed * std::f32::consts::PI / 0.6).cos()
+    }
+
+    fn render_tab_progress_bar(&self, is_loading: bool, pos: f32) -> impl IntoElement {
+        let p = self.palette;
+        let seg_w: f32 = 0.32;
+        let left_frac = (pos * (1.0 - seg_w)).clamp(0.0, 1.0 - seg_w);
+        div()
+            .absolute()
+            .left(px(8.0))
+            .right(px(8.0))
+            .bottom(px(1.5))
+            .h(px(2.0))
+            .rounded(px(1.0))
+            .overflow_hidden()
+            .bg(if is_loading {
+                p.accent
+            } else {
+                rgba(0x00000000)
+            })
+            .when(is_loading, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .h_full()
+                        .child(div().h_full().w(gpui::relative(left_frac)))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(seg_w))
+                                .rounded(px(1.0))
+                                .bg(p.accent_light),
+                        ),
+                )
+            })
+    }
+
+    fn is_settings_active(&self) -> bool {
+        self.active_tab().map(|t| t.is_settings).unwrap_or(false)
+    }
+
+    fn drain_webview_events(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        while let Ok(ev) = self.wv_rx.try_recv() {
+            changed = true;
+            match ev {
+                WebViewEvent::EnvironmentReady | WebViewEvent::TabReady { .. } => {}
+                WebViewEvent::TitleChanged { tab_id, title } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.title = if title.trim().is_empty() {
+                            "New Tab".to_string()
+                        } else {
+                            title
+                        };
+                    }
+                    if self.active_tab_id == Some(tab_id) {
+                        self.notify_ipc_title();
+                    }
+                }
+                WebViewEvent::UrlChanged {
+                    tab_id,
+                    url,
+                    can_go_back,
+                    can_go_forward,
+                } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.url = url.clone();
+                        tab.can_go_back = can_go_back;
+                        tab.can_go_forward = can_go_forward;
+                    }
+                    if self.active_tab_id == Some(tab_id) && !self.is_settings_active() {
+                        self.last_browsed_host = extract_host(&url);
+                        self.address_input
+                            .update(cx, |ti, cx| ti.set_value(url.clone(), cx));
+                        self.hamburger_address_input
+                            .update(cx, |ti, cx| ti.set_value(url.clone(), cx));
+                        if let Some(ref ipc) = self.ipc {
+                            ipc.send(&IpcOutbound::UrlChanged { url });
+                        }
+                    }
+                }
+                WebViewEvent::NavigationStarting { tab_id, url } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        let old_host = extract_host(&tab.url);
+                        let new_host = extract_host(&url);
+                        if !new_host.is_empty() && !old_host.eq_ignore_ascii_case(&new_host) {
+                            tab.favicon_png = None;
+                            tab.favicon_img = None;
+                        }
+                        tab.is_loading = true;
+                        if !url.is_empty() {
+                            tab.url = url;
+                        }
+                    }
+                    self.ensure_loading_anim(cx);
+                }
+                WebViewEvent::NavigationCompleted {
+                    tab_id,
+                    url,
+                    can_go_back,
+                    can_go_forward,
+                    is_success,
+                    was_canceled,
+                } => {
+                    // One-shot https:// -> http:// fallback when a default-HTTPS navigation fails
+                    if !is_success && !was_canceled {
+                        let fallback = self
+                            .tabs
+                            .iter_mut()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|t| t.pending_http_fallback.take());
+                        if let Some(http_url) = fallback {
+                            if let Some(ref wv) = self.webview {
+                                wv.navigate(tab_id, &http_url);
+                            }
+                            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                tab.url = http_url.clone();
+                                tab.is_loading = true;
+                            }
+                            if self.active_tab_id == Some(tab_id) && !self.is_settings_active() {
+                                self.last_browsed_host = extract_host(&http_url);
+                                self.address_input
+                                    .update(cx, |ti, cx| ti.set_value(http_url.clone(), cx));
+                                self.hamburger_address_input
+                                    .update(cx, |ti, cx| ti.set_value(http_url, cx));
+                            }
+                            continue;
+                        }
+                    }
+
+                    let mut title_for_hist = String::new();
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.is_loading = false;
+                        if is_success {
+                            tab.pending_http_fallback = None;
+                        }
+                        tab.url = url.clone();
+                        tab.can_go_back = can_go_back;
+                        tab.can_go_forward = can_go_forward;
+                        title_for_hist = tab.title.clone();
+                    }
+                    if self.active_tab_id == Some(tab_id) && !self.is_settings_active() {
+                        self.last_browsed_host = extract_host(&url);
+                        self.address_input
+                            .update(cx, |ti, cx| ti.set_value(url.clone(), cx));
+                        self.hamburger_address_input
+                            .update(cx, |ti, cx| ti.set_value(url.clone(), cx));
+                    }
+                    if is_success {
+                        self.history_svc
+                            .record(&mut self.history, &title_for_hist, &url);
+                    }
+                }
+                WebViewEvent::ProxyDocFailed { tab_id, url } => {
+                    if url.starts_with("https://") {
+                        let fallback = self
+                            .tabs
+                            .iter_mut()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|t| t.pending_http_fallback.take());
+                        if let Some(http_url) = fallback {
+                            if let Some(ref wv) = self.webview {
+                                wv.navigate(tab_id, &http_url);
+                            }
+                            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                tab.url = http_url.clone();
+                                tab.is_loading = true;
+                            }
+                            if self.active_tab_id == Some(tab_id) && !self.is_settings_active() {
+                                self.last_browsed_host = extract_host(&http_url);
+                                self.address_input
+                                    .update(cx, |ti, cx| ti.set_value(http_url.clone(), cx));
+                                self.hamburger_address_input
+                                    .update(cx, |ti, cx| ti.set_value(http_url, cx));
+                            }
+                        }
+                    }
+                }
+                WebViewEvent::FaviconChanged {
+                    tab_id,
+                    favicon_uri,
+                } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.favicon_uri = Some(favicon_uri);
+                    }
+                }
+                WebViewEvent::FaviconBytes { tab_id, png_bytes } => {
+                    if let Some(img) = decode_image_from_bytes(png_bytes.clone()) {
+                        let mut tab_url = String::new();
+                        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            tab.favicon_png = Some(png_bytes.clone());
+                            tab.favicon_img = Some(img.clone());
+                            tab_url = tab.url.clone();
+                        }
+                        if !tab_url.is_empty() {
+                            let key = tab_url.to_ascii_lowercase();
+                            if let Some(bm) = self
+                                .bookmarks
+                                .iter_mut()
+                                .find(|b| b.url.eq_ignore_ascii_case(&tab_url))
+                            {
+                                if bm.icon.is_none() {
+                                    bm.icon = Some(
+                                        base64::engine::general_purpose::STANDARD
+                                            .encode(&png_bytes),
+                                    );
+                                    self.bookmarks_svc.save(&self.bookmarks);
+                                }
+                                self.bookmark_favicons.insert(key, img);
+                            }
+                        }
+                    }
+                }
+                WebViewEvent::NewTabRequested { url, background } => {
+                    if !self.settings.tabs_enabled {
+                        if let Some(tab) = self.tabs.iter().find(|t| !t.is_settings) {
+                            let tid = tab.id;
+                            self.activate_tab(tid, cx);
+                            if let Some(ref wv) = self.webview {
+                                wv.navigate(tid, &url);
+                            }
+                        }
+                    } else {
+                        self.open_new_tab(Some(url), !background, cx);
+                    }
+                }
+                WebViewEvent::DownloadStarted {
+                    id,
+                    uri,
+                    result_path,
+                    total_bytes,
+                } => {
+                    let rec = DownloadRecord {
+                        uri,
+                        result_file_path: result_path,
+                        state: DownloadState::InProgress,
+                        bytes_received: 0,
+                        total_bytes,
+                        started_utc: Utc::now(),
+                    };
+                    self.downloads.insert(0, rec);
+                    for v in self.download_id_to_idx.values_mut() {
+                        *v += 1;
+                    }
+                    self.download_id_to_idx.insert(id, 0);
+                    self.downloads_svc.save(&self.downloads);
+                }
+                WebViewEvent::DownloadUpdated {
+                    id,
+                    bytes_received,
+                    total_bytes,
+                    state,
+                } => {
+                    if let Some(&idx) = self.download_id_to_idx.get(&id) {
+                        if let Some(dl) = self.downloads.get_mut(idx) {
+                            dl.bytes_received = bytes_received;
+                            if total_bytes > 0 {
+                                dl.total_bytes = total_bytes;
+                            }
+                            dl.state = state;
+                            self.downloads_svc.save(&self.downloads);
+                        }
+                    }
+                }
+                WebViewEvent::ProxyStatus(msg) => {
+                    self.proxy_status = msg;
+                }
+                WebViewEvent::ProxyResponseReady { req_id, result } => {
+                    if let Some(ref wv) = self.webview {
+                        wv.complete_proxy_response(req_id, result);
+                    }
+                    changed = false; // no UI re-render needed for each network sub-resource
+                }
+                WebViewEvent::Shortcut(sc) => match sc {
+                    WebViewShortcut::FocusAddressBar => {
+                        if !self.settings.show_toolbar {
+                            self.hamburger_open = true;
+                            self.sync_overlay_visibility();
+                        }
+                        self.pending_focus_address_bar = true;
+                    }
+                    WebViewShortcut::Reload => {
+                        if !self.is_settings_active() {
+                            if let (Some(id), Some(wv)) = (self.active_tab_id, &self.webview) {
+                                wv.reload(id);
+                            }
+                        }
+                    }
+                    WebViewShortcut::NewTab => {
+                        if self.settings.tabs_enabled {
+                            self.open_new_tab(None, true, cx);
+                            self.pending_focus_address_bar = true;
+                        }
+                    }
+                    WebViewShortcut::CloseTab => {
+                        if let Some(id) = self.active_tab_id {
+                            self.close_tab(id, cx);
+                        }
+                    }
+                    WebViewShortcut::ReopenClosedTab => {
+                        self.reopen_closed_tab(0, cx);
+                    }
+                },
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn active_tab(&self) -> Option<&BrowserTab> {
+        let id = self.active_tab_id?;
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub(crate) fn open_new_tab(
+        &mut self,
+        url: Option<String>,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let target_url = url.unwrap_or_else(|| self.settings.home_page.clone());
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+
+        self.tabs.push(BrowserTab {
+            id,
+            title: "New Tab".to_string(),
+            url: target_url.clone(),
+            is_settings: false,
+            is_loading: true,
+            can_go_back: false,
+            can_go_forward: false,
+            favicon_uri: None,
+            favicon_png: None,
+            favicon_img: None,
+            pending_http_fallback: None,
+        });
+
+        if activate {
+            self.active_tab_id = Some(id);
+            self.tabs_menu_open = false;
+            self.hamburger_open = false;
+            self.addr_ctx_menu = None;
+            self.ui_font_dropdown_open = false;
+            self.last_browsed_host = extract_host(&target_url);
+            self.address_input
+                .update(cx, |ti, cx| ti.set_value(target_url.clone(), cx));
+            self.hamburger_address_input
+                .update(cx, |ti, cx| ti.set_value(target_url.clone(), cx));
+        }
+
+        if let Some(ref wv) = self.webview {
+            wv.create_tab(id, target_url, activate);
+            if activate {
+                wv.set_active_tab(Some(id));
+            }
+        }
+        self.ensure_loading_anim(cx);
+        self.sync_overlay_visibility();
+        cx.notify();
+    }
+
+    /// Opens Settings as a real tab in the tab strip, or focuses it if already open.
+    fn open_settings_tab(&mut self, cx: &mut Context<Self>) {
+        self.pending_focus_window = true;
+        if let Some(existing) = self.tabs.iter().find(|t| t.is_settings) {
+            let id = existing.id;
+            self.activate_tab(id, cx);
+            return;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(BrowserTab {
+            id,
+            title: "Settings".to_string(),
+            url: String::new(),
+            is_settings: true,
+            is_loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            favicon_uri: None,
+            favicon_png: None,
+            favicon_img: None,
+            pending_http_fallback: None,
+        });
+        self.activate_tab(id, cx);
+    }
+
+    pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.is_settings) {
+            let id = tab.id;
+            self.close_tab(id, cx);
+        }
+    }
+
+    fn activate_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.active_tab_id = Some(tab_id);
+        self.tabs_menu_open = false;
+        self.hamburger_open = false;
+        self.addr_ctx_menu = None;
+        self.ui_font_dropdown_open = false;
+
+        let is_settings = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.is_settings)
+            .unwrap_or(false);
+
+        if is_settings {
+            self.address_input.update(cx, |ti, cx| ti.set_value("", cx));
+            if let Some(ref wv) = self.webview {
+                wv.set_active_tab(None);
+            }
+        } else {
+            if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+                let url = tab.url.clone();
+                self.last_browsed_host = extract_host(&url);
+                self.address_input
+                    .update(cx, |ti, cx| ti.set_value(url.clone(), cx));
+                self.hamburger_address_input
+                    .update(cx, |ti, cx| ti.set_value(url, cx));
+            }
+            if let Some(ref wv) = self.webview {
+                wv.set_active_tab(Some(tab_id));
+            }
+        }
+        self.sync_overlay_visibility();
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
+            let removed = self.tabs.remove(pos);
+            if !removed.is_settings && !removed.url.is_empty() && !removed.url.starts_with("about:")
+            {
+                self.closed_tabs.insert(
+                    0,
+                    ClosedTabEntry {
+                        title: removed.title,
+                        url: removed.url,
+                    },
+                );
+                if self.closed_tabs.len() > MAX_CLOSED_TABS {
+                    self.closed_tabs.truncate(MAX_CLOSED_TABS);
+                }
+            }
+            if !removed.is_settings {
+                if let Some(ref wv) = self.webview {
+                    wv.close_tab(tab_id);
+                }
+            }
+
+            if self.tabs.is_empty() {
+                let home = self.settings.home_page.clone();
+                self.open_new_tab(Some(home), true, cx);
+                return;
+            }
+
+            if self.active_tab_id == Some(tab_id) {
+                let next_idx = pos.min(self.tabs.len() - 1);
+                let next_id = self.tabs[next_idx].id;
+                self.activate_tab(next_id, cx);
+                return;
+            }
+            cx.notify();
+        }
+    }
+
+    fn reopen_closed_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.closed_tabs.len() {
+            let entry = self.closed_tabs.remove(idx);
+            self.open_new_tab(Some(entry.url), true, cx);
+        }
+    }
+
+    fn navigate_from_bar(&mut self, raw: &str, cx: &mut Context<Self>) {
+        self.navigate_input_with_mode(raw, false, cx);
+    }
+
+    fn navigate_input_with_mode(&mut self, raw: &str, ctrl_enter: bool, cx: &mut Context<Self>) {
+        let resolved = resolve_input(raw, &self.settings.search_template, ctrl_enter);
+        let uri = resolved.url;
+        self.addr_ctx_menu = None;
+
+        // If currently on Settings tab, open/navigate a web tab and attach any http fallback
+        if self.is_settings_active() {
+            self.open_new_tab(Some(uri), true, cx);
+            if let Some(aid) = self.active_tab_id {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == aid) {
+                    tab.pending_http_fallback = resolved.http_fallback;
+                }
+            }
+            return;
+        }
+
+        if let Some(aid) = self.active_tab_id {
+            if let Some(ref wv) = self.webview {
+                wv.navigate(aid, &uri);
+            }
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == aid) {
+                tab.url = uri.clone();
+                tab.is_loading = true;
+                tab.pending_http_fallback = resolved.http_fallback;
+            }
+            self.ensure_loading_anim(cx);
+            self.last_browsed_host = extract_host(&uri);
+            self.address_input
+                .update(cx, |ti, cx| ti.set_value(uri.clone(), cx));
+            self.hamburger_address_input
+                .update(cx, |ti, cx| ti.set_value(uri, cx));
+        }
+        self.sync_overlay_visibility();
+        cx.notify();
+    }
+
+    fn toggle_bookmark_current(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab().cloned() else {
+            return;
+        };
+        if tab.is_settings || tab.url.is_empty() || tab.url.starts_with("about:") {
+            return;
+        }
+        let icon_b64 = tab
+            .favicon_png
+            .as_deref()
+            .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
+        let has_inline_icon = icon_b64.is_some();
+        let added = self
+            .bookmarks_svc
+            .toggle(&mut self.bookmarks, &tab.title, &tab.url, icon_b64);
+        if added {
+            if let Some(img) = tab.favicon_img.clone() {
+                self.bookmark_favicons
+                    .insert(tab.url.to_ascii_lowercase(), img);
+            } else if !has_inline_icon {
+                let url_clone = tab.url.clone();
+                let bookmarks_path = self.paths.bookmarks_file.clone();
+                std::thread::spawn(move || {
+                    if let Some(icon_b64) = fetch_favicon_base64(&url_clone) {
+                        let mut list: Vec<BookmarkEntry> =
+                            crate::core::storage::JsonFile::read(&bookmarks_path, Vec::new);
+                        if let Some(b) = list
+                            .iter_mut()
+                            .find(|b| b.url.eq_ignore_ascii_case(&url_clone))
+                        {
+                            b.icon = Some(icon_b64);
+                            let _ = crate::core::storage::JsonFile::write(&bookmarks_path, &list);
+                        }
+                    }
+                });
+            }
+        } else {
+            self.bookmark_favicons
+                .remove(&tab.url.to_ascii_lowercase());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_and_apply_settings(&mut self, cx: &mut Context<Self>) {
+        self.palette =
+            ThemePalette::resolve(self.settings.theme_mode(), &self.settings.accent_color);
+        self.sync_input_palettes(cx);
+        self.settings_svc.save(&self.settings);
+        if let Some(ref wv) = self.webview {
+            wv.apply_settings(self.settings.clone());
+        }
+        cx.notify();
+    }
+
+    fn sync_input_palettes(&mut self, cx: &mut Context<Self>) {
+        let p = self.palette;
+        for input in [
+            &self.address_input,
+            &self.hamburger_address_input,
+            &self.accent_input,
+            &self.proxy_host_input,
+            &self.proxy_port_input,
+            &self.proxy_user_input,
+            &self.proxy_pass_input,
+            &self.proxy_url_input,
+            &self.proxy_url_header_input,
+            &self.proxy_no_redirect_header_input,
+        ] {
+            input.update(cx, |ti, cx| ti.set_palette(p, cx));
+        }
+    }
+
+    pub(crate) fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.settings.theme_override = mode.as_str().to_string();
+        self.save_and_apply_settings(cx);
+    }
+
+    pub(crate) fn density(&self) -> DensityMetrics {
+        DensityMetrics::for_density(self.settings.ui_density)
+    }
+
+    pub(crate) fn set_ui_density(&mut self, density: UiDensity, cx: &mut Context<Self>) {
+        self.settings.ui_density = density;
+        let addr_h = self.density().addr_h;
+        self.address_input
+            .update(cx, |ti, cx| ti.set_height(addr_h, cx));
+        self.save_and_apply_settings(cx);
+    }
+
+    pub(crate) fn set_tab_layout(&mut self, layout: TabLayout, cx: &mut Context<Self>) {
+        self.settings.tab_layout = layout.as_str().to_string();
+        self.tab_pan_offset = 0.0;
+        self.save_and_apply_settings(cx);
+    }
+
+    pub(crate) fn adjust_zoom(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let next = ((self.settings.default_zoom + delta) * 10.0).round() / 10.0;
+        self.set_zoom(next, cx);
+    }
+
+    pub(crate) fn set_zoom(&mut self, z: f64, cx: &mut Context<Self>) {
+        self.settings.default_zoom = z.clamp(0.5, 2.0);
+        self.save_and_apply_settings(cx);
+    }
+
+    pub(crate) fn apply_accent_hex(&mut self, hex: &str, cx: &mut Context<Self>) {
+        self.accent_error = None;
+        self.settings.accent_color = hex.to_string();
+        self.accent_input
+            .update(cx, |ti, cx| ti.set_value(hex.to_string(), cx));
+        self.save_and_apply_settings(cx);
+    }
+
+    pub(crate) fn apply_custom_accent(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.apply_accent_hex("", cx);
+            return;
+        }
+        if !is_valid_hex_color(trimmed) {
+            self.accent_error = Some("Invalid color — use #RRGGBB.".to_string());
+            cx.notify();
+            return;
+        }
+        self.apply_accent_hex(trimmed, cx);
+    }
+
+    pub(crate) fn set_site_font_rule(
+        &mut self,
+        host: &str,
+        font: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let norm = normalize_host(host);
+        if norm.is_empty() {
+            return;
+        }
+        self.settings
+            .web_font
+            .per_site
+            .retain(|r| normalize_host(&r.host) != norm);
+        if let Some(f) = font {
+            self.settings.web_font.per_site.push(WebFontRule {
+                host: norm,
+                font: f.to_string(),
+            });
+        }
+        self.save_and_apply_settings(cx);
+    }
+
+    pub(crate) fn apply_proxy_from_inputs(&mut self, cx: &mut Context<Self>) {
+        let host = self.proxy_host_input.read(cx).value().trim().to_string();
+        let port = self
+            .proxy_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(0);
+        let user = self.proxy_user_input.read(cx).value().trim().to_string();
+        let pass = self.proxy_pass_input.read(cx).value().to_string();
+        let url = self.proxy_url_input.read(cx).value().trim().to_string();
+        let url_hdr = self
+            .proxy_url_header_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let no_redir_hdr = self
+            .proxy_no_redirect_header_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+
+        self.settings.proxy.set_mode(self.proxy_draft_mode);
+        self.settings.proxy.r#type = self.proxy_draft_type.as_str().to_string();
+        self.settings.proxy.host = host;
+        self.settings.proxy.port = port;
+        self.settings.proxy.username = user;
+        self.settings.proxy.password_protected = dpapi::protect(&pass);
+        self.settings.proxy.url = url;
+        self.settings.proxy.url_header_name = if url_hdr.is_empty() {
+            crate::core::models::DEFAULT_HTTP_FLOW_URL_HEADER.to_string()
+        } else {
+            url_hdr
+        };
+        self.settings.proxy.no_redirect_header_name = if no_redir_hdr.is_empty() {
+            crate::core::models::DEFAULT_HTTP_FLOW_NO_REDIRECT_HEADER.to_string()
+        } else {
+            no_redir_hdr
+        };
+
+        self.settings_svc.save(&self.settings);
+
+        let tab_urls: Vec<(u64, String)> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_settings)
+            .map(|t| (t.id, t.url.clone()))
+            .collect();
+        if let Some(ref wv) = self.webview {
+            wv.apply_proxy(self.settings.clone(), tab_urls);
+        }
+        cx.notify();
+    }
+
+    fn sync_overlay_visibility(&self) {
+        let hide = self.is_settings_active()
+            || self.tabs_menu_open
+            || self.hamburger_open
+            || self.addr_ctx_menu.is_some();
+        if let Some(ref wv) = self.webview {
+            wv.set_overlay_hidden(hide);
+        }
+    }
+
+    fn notify_ipc_title(&mut self) {
+        let Some(ref ipc) = self.ipc else {
+            return;
+        };
+        let title = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        if title != self.last_reported_title {
+            self.last_reported_title = title.clone();
+            ipc.send(&IpcOutbound::TitleChanged { title });
+        }
+    }
+
+    fn drain_ipc_commands(&mut self, cx: &mut Context<Self>) {
+        let mut cmds = Vec::new();
+        if let Some(ref ipc) = self.ipc {
+            while let Some(cmd) = ipc.try_recv() {
+                cmds.push(cmd);
+            }
+        }
+        if cmds.is_empty() {
+            return;
+        }
+        for cmd in cmds {
+            match cmd {
+                IpcCommand::SetTheme { bg, fg, accent } => {
+                    self.embed.bg = Some(bg.clone());
+                    self.embed.fg = Some(fg.clone());
+                    self.embed.accent = Some(accent.clone());
+                    self.palette = ThemePalette::from_vs_theme(&bg, &fg, &accent);
+                    self.sync_input_palettes(cx);
+                    cx.notify();
+                }
+                IpcCommand::Navigate { url } => {
+                    self.navigate_input_with_mode(&url, false, cx);
+                }
+                IpcCommand::NewTab { url } => {
+                    self.open_new_tab(url, true, cx);
+                    self.notify_ipc_title();
+                }
+                IpcCommand::Back => {
+                    if let (Some(id), Some(wv)) = (self.active_tab_id, &self.webview) {
+                        wv.go_back(id);
+                    }
+                }
+                IpcCommand::Forward => {
+                    if let (Some(id), Some(wv)) = (self.active_tab_id, &self.webview) {
+                        wv.go_forward(id);
+                    }
+                }
+                IpcCommand::Reload => {
+                    if let (Some(id), Some(wv)) = (self.active_tab_id, &self.webview) {
+                        wv.reload(id);
+                    }
+                }
+                IpcCommand::Stop => {
+                    if let (Some(id), Some(wv)) = (self.active_tab_id, &self.webview) {
+                        wv.stop(id);
+                    }
+                }
+                IpcCommand::Home => {
+                    let home = self.settings.home_page.clone();
+                    self.navigate_input_with_mode(&home, false, cx);
+                }
+                IpcCommand::CloseTab { id } => {
+                    if let Some(tid) = id.or(self.active_tab_id) {
+                        self.close_tab(tid, cx);
+                        self.notify_ipc_title();
+                    }
+                }
+                IpcCommand::SelectTab { id } => {
+                    if self.tabs.iter().any(|t| t.id == id) {
+                        self.active_tab_id = Some(id);
+                        if let Some(ref wv) = self.webview {
+                            wv.set_active_tab(if self.is_settings_active() { None } else { Some(id) });
+                        }
+                        self.notify_ipc_title();
+                        cx.notify();
+                    }
+                }
+                IpcCommand::OpenSettings => {
+                    self.open_settings_tab(cx);
+                    self.notify_ipc_title();
+                }
+                IpcCommand::SetHomePage { url } => {
+                    self.settings.home_page = url;
+                    self.settings_svc.save(&self.settings);
+                    cx.notify();
+                }
+                IpcCommand::ApplyProxy => {
+                    if let Some(ref wv) = self.webview {
+                        let urls: Vec<(u64, String)> = self
+                            .tabs
+                            .iter()
+                            .filter(|t| !t.is_settings)
+                            .map(|t| (t.id, t.url.clone()))
+                            .collect();
+                        wv.apply_proxy(self.settings.clone(), urls);
+                    }
+                }
+                IpcCommand::Resize { width, height } => {
+                    if let Some(raw_hwnd) = self.own_hwnd {
+                        win32::resize_hwnd(
+                            windows::Win32::Foundation::HWND(raw_hwnd as *mut _),
+                            width,
+                            height,
+                        );
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_webview_bounds(&self, window: &Window) {
+        let Some(ref wv) = self.webview else {
+            return;
+        };
+        let vp = window.viewport_size();
+        let scale = window.scale_factor();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+
+        let show_horiz_tabs =
+            self.settings.tabs_enabled && self.settings.tab_layout_enum() == TabLayout::Horizontal;
+        let show_vert_tabs =
+            self.settings.tabs_enabled && self.settings.tab_layout_enum() == TabLayout::Vertical;
+        let show_bookmarks = self.settings.show_bookmarks_bar
+            && !self.is_settings_active()
+            && !self.bookmarks.is_empty();
+
+        let left_logical = if show_vert_tabs {
+            (self.settings.tab_rail_width as f32) + SPLITTER_W
+        } else {
+            0.0
+        };
+        let d = self.density();
+        let mut top_logical = if self.is_embedded() { 0.0 } else { d.titlebar_h };
+        if show_horiz_tabs {
+            top_logical += d.tabstrip_h + TAB_ACCENT_LINE_H;
+        }
+        if self.settings.show_toolbar {
+            top_logical += d.toolbar_h;
+        }
+        if show_bookmarks {
+            top_logical += d.bookmarks_h;
+        }
+
+        let left = (left_logical * scale).round() as i32;
+        let top = (top_logical * scale).round() as i32;
+        let right = (vp_w * scale).round() as i32;
+        let bottom = (vp_h * scale).round() as i32;
+        wv.update_bounds(left, top, right, bottom);
+    }
+
+    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let vp_w = f32::from(window.viewport_size().width);
+        let is_max = window.is_maximized();
+        let page_title = self
+            .active_tab()
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(self.density().titlebar_h))
+            .bg(p.title_bg)
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .id("titlebar_drag")
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .px(px(10.0))
+                    .overflow_hidden()
+                    .child(
+                        gpui::img(self.title_icon.clone())
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .when(vp_w > 70.0, |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .child(div().text_color(p.title_brand_accent).child("Rust"))
+                                        .child(div().text_color(p.chrome_fg).child("Navigator")),
+                                )
+                            })
+                            .when(vp_w >= 320.0 && !page_title.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .text_color(p.muted_fg)
+                                        .truncate()
+                                        .child(format!("  -  {page_title}")),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .flex_shrink_0()
+                    .when(!self.settings.show_toolbar, |this| {
+                        this.child(
+                            div()
+                                .id("tb_hamburger")
+                                .w(px(34.0))
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.title_hover))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.hamburger_open = !this.hamburger_open;
+                                    this.tabs_menu_open = false;
+                                    this.addr_ctx_menu = None;
+                                    this.sync_overlay_visibility();
+                                    if this.hamburger_open {
+                                        win32::focus_window_hwnd(window);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(svg_icon(ICON_MORE_VERTICAL, 16.0, p.title_fg)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("win_min")
+                            .w(px(40.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.title_hover))
+                            .on_click(cx.listener(|_this, _, window, _cx| {
+                                window.minimize_window();
+                            }))
+                            .child(svg_icon(ICON_MINUS, 14.0, p.title_fg)),
+                    )
+                    .child(
+                        div()
+                            .id("win_max")
+                            .w(px(40.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.title_hover))
+                            .on_click(cx.listener(|_this, _, window, _cx| {
+                                window.zoom_window();
+                            }))
+                            .child(svg_icon(
+                                if is_max { ICON_COPY } else { ICON_SQUARE },
+                                13.0,
+                                p.title_fg,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("win_close")
+                            .w(px(42.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.close_hover_bg))
+                            .on_click(cx.listener(|this, _, window, _cx| {
+                                let vp = window.viewport_size();
+                                this.settings.window_width = Some(f32::from(vp.width) as f64);
+                                this.settings.window_height = Some(f32::from(vp.height) as f64);
+                                this.settings.window_maximized = window.is_maximized();
+                                this.settings_svc.save(&this.settings);
+                                window.remove_window();
+                            }))
+                            .child(svg_icon(ICON_X, 14.0, p.title_fg)),
+                    ),
+            )
+    }
+
+    fn render_horizontal_tabs(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let d = self.density();
+        let new_tab_reserve = (d.tabstrip_btn + 6.0) as f64;
+        let vp_w = (f32::from(window.viewport_size().width) - 96.0).max(120.0) as f64;
+        let tab_w = item_extent(
+            self.tabs.len(),
+            (vp_w - new_tab_reserve).max(80.0),
+            HORIZONTAL_TAB_MIN,
+            HORIZONTAL_TAB_MAX,
+            true,
+        );
+        let content_w = (self.tabs.len() as f64) * (tab_w + 2.0) + new_tab_reserve;
+        let max_off = max_offset(content_w, vp_w);
+        let pan = self.tab_pan_offset.clamp(0.0, max_off);
+        let ping_pong = self.loading_ping_pong_pos();
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .w_full()
+                    .h(px(d.tabstrip_h))
+                    .px(px(6.0))
+                    .pt(px((d.tabstrip_h - d.htab_h).max(2.0)))
+                    .bg(p.title_bg)
+                    .child(
+                        div()
+                            .id("horiz_tab_scroll")
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_end()
+                            .overflow_hidden()
+                            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _w, cx| {
+                                let delta = match ev.delta {
+                                    gpui::ScrollDelta::Lines(pt) => (pt.y + pt.x) as f64 * 36.0,
+                                    gpui::ScrollDelta::Pixels(pt) => {
+                                        (f32::from(pt.y) + f32::from(pt.x)) as f64
+                                    }
+                                };
+                                this.tab_pan_offset =
+                                    (this.tab_pan_offset - delta).clamp(0.0, max_off);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .gap(px(2.0))
+                                    .ml(px(-(pan as f32)))
+                                    .children(self.tabs.iter().map(|tab| {
+                                        let id = tab.id;
+                                        let active = self.active_tab_id == Some(id);
+                                        let bg = if active {
+                                            p.tab_active_bg
+                                        } else {
+                                            p.tab_inactive_bg
+                                        };
+                                        let fg = if active {
+                                            p.tab_selected_fg
+                                        } else {
+                                            p.chrome_fg
+                                        };
+                                        let icon_path = if tab.is_settings {
+                                            ICON_SETTINGS
+                                        } else {
+                                            ICON_GLOBE
+                                        };
+                                        let fav_img = if tab.is_settings {
+                                            None
+                                        } else {
+                                            tab.favicon_img.clone()
+                                        };
+                                        div()
+                                            .id(SharedString::from(format!("htab_{id}")))
+                                            .relative()
+                                            .w(px(tab_w as f32))
+                                            .h(px(d.htab_h))
+                                            .flex_shrink_0()
+                                            .rounded_t(px(6.0))
+                                            .bg(bg)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                if active {
+                                                    s
+                                                } else {
+                                                    s.bg(p.title_hover)
+                                                }
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _w, cx| {
+                                                    this.activate_tab(id, cx);
+                                                }),
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Middle,
+                                                cx.listener(move |this, _, _w, cx| {
+                                                    this.close_tab(id, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h_full()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .px(px(8.0))
+                                                    .gap(px(6.0))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(if let Some(img) = fav_img {
+                                                                gpui::img(img)
+                                                                    .w(px(d.tab_icon))
+                                                                    .h(px(d.tab_icon))
+                                                                    .rounded(px(2.0))
+                                                                    .into_any_element()
+                                                            } else {
+                                                                svg_icon(icon_path, d.tab_icon, fg)
+                                                                    .into_any_element()
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .h(px(d.htab_h - 2.0))
+                                                            .text_size(px(d.tab_font))
+                                                            .line_height(px(d.htab_h - 2.0))
+                                                            .text_color(fg)
+                                                            .truncate()
+                                                            .child(tab.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "htab_x_{id}"
+                                                            )))
+                                                            .flex_shrink_0()
+                                                            .w(px(16.0))
+                                                            .h(px(16.0))
+                                                            .rounded(px(3.5))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .hover(|s| s.bg(rgba(0x00000028)))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _w, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.close_tab(id, cx);
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(svg_icon(ICON_X, 12.0, fg)),
+                                                    ),
+                                            )
+                                            .child(self.render_tab_progress_bar(tab.is_loading, ping_pong))
+                                    }))
+                                    .child(
+                                        div()
+                                            .h(px(d.htab_h))
+                                            .ml(px(4.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .child(self.icon_btn(
+                                                "new_tab_btn",
+                                                ICON_PLUS,
+                                                false,
+                                                cx,
+                                                |this, cx| {
+                                                    this.open_new_tab(None, true, cx);
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        // Right strip controls: chevron, normal Settings button
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .pb(px(1.0))
+                            .pl(px(6.0))
+                            .child(self.icon_btn(
+                                "tabs_chev_btn",
+                                ICON_CHEVRON_DOWN,
+                                self.tabs_menu_open,
+                                cx,
+                                |this, cx| {
+                                    this.tabs_menu_open = !this.tabs_menu_open;
+                                    this.hamburger_open = false;
+                                    this.addr_ctx_menu = None;
+                                    this.sync_overlay_visibility();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.icon_btn(
+                                "settings_gear_btn",
+                                ICON_SETTINGS,
+                                false,
+                                cx,
+                                |this, cx| {
+                                    this.open_settings_tab(cx);
+                                },
+                            )),
+                    ),
+            )
+            // 2px accent-colored horizontal line directly underneath the tabs
+            .child(div().w_full().h(px(TAB_ACCENT_LINE_H)).bg(p.accent))
+    }
+
+    fn render_vertical_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let rail_w = clamp_rail_width(self.settings.tab_rail_width) as f32;
+        let ping_pong = self.loading_ping_pong_pos();
+
+        div()
+            .flex()
+            .h_full()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .w(px(rail_w))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .bg(p.title_bg)
+                    .border_r_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .id("vert_tabs_scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .p(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .children(self.tabs.iter().map(|tab| {
+                                let id = tab.id;
+                                let active = self.active_tab_id == Some(id);
+                                let bg = if active {
+                                    p.tab_active_bg
+                                } else {
+                                    p.tab_inactive_bg
+                                };
+                                let fg = if active {
+                                    p.tab_selected_fg
+                                } else {
+                                    p.chrome_fg
+                                };
+                                let icon_path = if tab.is_settings {
+                                    ICON_SETTINGS
+                                } else {
+                                    ICON_GLOBE
+                                };
+                                let fav_img = if tab.is_settings {
+                                    None
+                                } else {
+                                    tab.favicon_img.clone()
+                                };
+                                div()
+                                    .id(SharedString::from(format!("vtab_{id}")))
+                                    .relative()
+                                    .w_full()
+                                    .h(px(self.density().vtab_h))
+                                    .rounded(px(5.0))
+                                    .bg(bg)
+                                    .cursor_pointer()
+                                    .hover(move |s| if active { s } else { s.bg(p.title_hover) })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _w, cx| {
+                                            this.activate_tab(id, cx);
+                                        }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Middle,
+                                        cx.listener(move |this, _, _w, cx| {
+                                            this.close_tab(id, cx);
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h_full()
+                                            .px(px(8.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(if let Some(img) = fav_img {
+                                                        gpui::img(img)
+                                                            .w(px(self.density().tab_icon))
+                                                            .h(px(self.density().tab_icon))
+                                                            .rounded(px(2.0))
+                                                            .into_any_element()
+                                                    } else {
+                                                        svg_icon(
+                                                            icon_path,
+                                                            self.density().tab_icon,
+                                                            fg,
+                                                        )
+                                                        .into_any_element()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h(px(self.density().vtab_h - 2.0))
+                                                    .text_size(px(self.density().tab_font))
+                                                    .line_height(px(self.density().vtab_h - 2.0))
+                                                    .text_color(fg)
+                                                    .truncate()
+                                                    .child(tab.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("vtab_x_{id}")))
+                                                    .flex_shrink_0()
+                                                    .w(px(16.0))
+                                                    .h(px(16.0))
+                                                    .rounded(px(3.5))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(|s| s.bg(rgba(0x00000028)))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _w, cx| {
+                                                            cx.stop_propagation();
+                                                            this.close_tab(id, cx);
+                                                        }),
+                                                    )
+                                                    .child(svg_icon(ICON_X, 12.0, fg)),
+                                            ),
+                                    )
+                                    .child(self.render_tab_progress_bar(tab.is_loading, ping_pong))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(6.0))
+                            .py(px(6.0))
+                            .border_t_1()
+                            .border_color(p.border)
+                            .child(self.icon_btn("v_new_tab", ICON_PLUS, false, cx, |this, cx| {
+                                this.open_new_tab(None, true, cx);
+                            }))
+                            .child(self.icon_btn(
+                                "v_chev",
+                                ICON_CHEVRON_DOWN,
+                                self.tabs_menu_open,
+                                cx,
+                                |this, cx| {
+                                    this.tabs_menu_open = !this.tabs_menu_open;
+                                    this.hamburger_open = false;
+                                    this.addr_ctx_menu = None;
+                                    this.sync_overlay_visibility();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.icon_btn(
+                                "v_settings",
+                                ICON_SETTINGS,
+                                false,
+                                cx,
+                                |this, cx| {
+                                    this.open_settings_tab(cx);
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("vert_rail_splitter")
+                    .w(px(SPLITTER_W))
+                    .h_full()
+                    .bg(if self.dragging_splitter {
+                        p.accent
+                    } else {
+                        p.border
+                    })
+                    .cursor_col_resize()
+                    .hover(move |s| s.bg(p.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _w, cx| {
+                            this.dragging_splitter = true;
+                            cx.notify();
+                        }),
+                    ),
+            )
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let settings_active = self.is_settings_active();
+        let active = self.active_tab();
+        let can_back = !settings_active && active.map(|t| t.can_go_back).unwrap_or(false);
+        let can_fwd = !settings_active && active.map(|t| t.can_go_forward).unwrap_or(false);
+        let is_loading = !settings_active && active.map(|t| t.is_loading).unwrap_or(false);
+        let cur_url = active.map(|t| t.url.as_str()).unwrap_or("");
+        let is_bm = !settings_active && BookmarksService::is_bookmarked(&self.bookmarks, cur_url);
+
+        let d = self.density();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(d.toolbar_gap))
+            .w_full()
+            .h(px(d.toolbar_h))
+            .px(px(d.toolbar_px))
+            .pt(px(2.0))
+            .bg(p.toolbar_bg)
+            .border_b_1()
+            .border_color(p.border)
+            .child(self.nav_btn("nav_back", ICON_ARROW_LEFT, can_back, cx, |this, _cx| {
+                if let (Some(id), Some(wv)) = (this.active_tab_id, &this.webview) {
+                    wv.go_back(id);
+                }
+            }))
+            .child(self.nav_btn("nav_fwd", ICON_ARROW_RIGHT, can_fwd, cx, |this, _cx| {
+                if let (Some(id), Some(wv)) = (this.active_tab_id, &this.webview) {
+                    wv.go_forward(id);
+                }
+            }))
+            .child(self.nav_btn(
+                "nav_reload",
+                if is_loading { ICON_X } else { ICON_ROTATE_CW },
+                !settings_active,
+                cx,
+                move |this, _cx| {
+                    if let (Some(id), Some(wv)) = (this.active_tab_id, &this.webview) {
+                        if is_loading {
+                            wv.stop(id);
+                        } else {
+                            wv.reload(id);
+                        }
+                    }
+                },
+            ))
+            .child(self.nav_btn("nav_home", ICON_HOME, true, cx, |this, cx| {
+                let home = this.settings.home_page.clone();
+                this.navigate_from_bar(&home, cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .mx(px(d.toolbar_gap))
+                    .flex()
+                    .items_center()
+                    .child(self.address_input.clone()),
+            )
+            .child(
+                self.nav_btn("nav_go", ICON_CORNER_DOWN_LEFT, true, cx, |this, cx| {
+                    let raw = this.address_input.read(cx).value().to_string();
+                    this.navigate_from_bar(&raw, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("nav_star")
+                    .w(px(d.toolbar_btn))
+                    .h(px(d.toolbar_btn))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.title_hover))
+                    .on_click(cx.listener(|this, _, _w, cx| {
+                        this.toggle_bookmark_current(cx);
+                    }))
+                    .child(svg_icon(
+                        if is_bm { ICON_STAR_FILLED } else { ICON_STAR },
+                        d.toolbar_icon - 0.5,
+                        if is_bm { p.accent } else { p.chrome_fg },
+                    )),
+            )
+            .when(!self.settings.tabs_enabled, |this| {
+                this.child(self.icon_btn(
+                    "single_win_gear",
+                    ICON_SETTINGS,
+                    false,
+                    cx,
+                    |this, cx| {
+                        this.open_settings_tab(cx);
+                    },
+                ))
+            })
+    }
+
+    fn render_bookmarks_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .w_full()
+            .h(px(self.density().bookmarks_h))
+            .px(px(8.0))
+            .bg(p.toolbar_bg)
+            .border_b_1()
+            .border_color(p.border)
+            .overflow_hidden()
+            .children(self.bookmarks.iter().enumerate().map(|(i, bm)| {
+                let url = bm.url.clone();
+                let fav_img = self
+                    .bookmark_favicons
+                    .get(&bm.url.to_ascii_lowercase())
+                    .cloned();
+                div()
+                    .id(SharedString::from(format!("bm_{i}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .max_w(px(160.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .text_size(px(11.5))
+                    .text_color(p.chrome_fg)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.title_hover))
+                    .on_click(cx.listener(move |this, _, _w, cx| {
+                        this.navigate_from_bar(&url, cx);
+                    }))
+                    .child(if let Some(img) = fav_img {
+                        gpui::img(img)
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded(px(2.0))
+                            .flex_shrink_0()
+                            .into_any_element()
+                    } else {
+                        svg_icon(ICON_GLOBE, 13.0, p.accent).into_any_element()
+                    })
+                    .child(div().truncate().child(bm.title.clone()))
+            }))
+    }
+
+    fn render_tabs_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .id("tabs_menu_popup")
+            .absolute()
+            .top(px(self.density().titlebar_h + self.density().tabstrip_h + TAB_ACCENT_LINE_H + 2.0))
+            .right(px(8.0))
+            .w(px(280.0))
+            .max_h(px(420.0))
+            .bg(p.panel_bg)
+            .border_1()
+            .border_color(p.border)
+            .rounded(px(8.0))
+            .shadow_lg()
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .text_size(px(10.5))
+                    .text_color(p.muted_fg)
+                    .child(format!("OPEN TABS ({})", self.tabs.len())),
+            )
+            .children(self.tabs.iter().map(|tab| {
+                let id = tab.id;
+                let active = self.active_tab_id == Some(id);
+                let fg = if active { p.tab_selected_fg } else { p.chrome_fg };
+                let icon_path = if tab.is_settings {
+                    ICON_SETTINGS
+                } else {
+                    ICON_GLOBE
+                };
+                div()
+                    .id(SharedString::from(format!("m_tab_{id}")))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(5.0))
+                    .bg(if active { p.accent } else { rgba(0x00000000) })
+                    .text_color(fg)
+                    .text_size(px(12.0))
+                    .cursor_pointer()
+                    .hover(move |s| if active { s } else { s.bg(p.title_hover) })
+                    .on_click(cx.listener(move |this, _, _w, cx| {
+                        this.activate_tab(id, cx);
+                    }))
+                    .child(svg_icon(icon_path, 14.0, fg))
+                    .child(div().flex_1().truncate().child(tab.title.clone()))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("m_tab_x_{id}")))
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(rgba(0x00000028)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.close_tab(id, cx);
+                                }),
+                            )
+                            .child(svg_icon(ICON_X, 13.0, fg)),
+                    )
+            }))
+            .when(!self.closed_tabs.is_empty(), |this| {
+                this.child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .text_size(px(10.5))
+                            .text_color(p.muted_fg)
+                            .child("RECENTLY CLOSED"),
+                    )
+                    .children(self.closed_tabs.iter().enumerate().map(|(i, ct)| {
+                        div()
+                            .id(SharedString::from(format!("closed_{i}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .text_size(px(12.0))
+                            .text_color(p.chrome_fg)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.title_hover))
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                this.reopen_closed_tab(i, cx);
+                            }))
+                            .child(svg_icon(ICON_GLOBE, 14.0, p.muted_fg))
+                            .child(div().truncate().child(ct.title.clone()))
+                    }))
+            })
+    }
+
+    fn render_hamburger_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let host = normalize_host(&self.last_browsed_host);
+
+        div()
+            .absolute()
+            .top(px(self.density().titlebar_h + 2.0))
+            .right(px(8.0))
+            .w(px(300.0))
+            .bg(p.panel_bg)
+            .border_1()
+            .border_color(p.border)
+            .rounded(px(8.0))
+            .shadow_lg()
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(self.hamburger_address_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .child(self.nav_btn("hm_back", ICON_ARROW_LEFT, true, cx, |this, _cx| {
+                        if let (Some(id), Some(wv)) = (this.active_tab_id, &this.webview) {
+                            wv.go_back(id);
+                        }
+                    }))
+                    .child(self.nav_btn("hm_fwd", ICON_ARROW_RIGHT, true, cx, |this, _cx| {
+                        if let (Some(id), Some(wv)) = (this.active_tab_id, &this.webview) {
+                            wv.go_forward(id);
+                        }
+                    }))
+                    .child(self.nav_btn("hm_rel", ICON_ROTATE_CW, true, cx, |this, _cx| {
+                        if let (Some(id), Some(wv)) = (this.active_tab_id, &this.webview) {
+                            wv.reload(id);
+                        }
+                    }))
+                    .child(self.nav_btn("hm_home", ICON_HOME, true, cx, |this, cx| {
+                        let home = this.settings.home_page.clone();
+                        this.hamburger_open = false;
+                        this.navigate_from_bar(&home, cx);
+                    })),
+            )
+            .when(!host.is_empty(), |this| {
+                let h_def = host.clone();
+                let h_off = host.clone();
+                this.child(div().h(px(1.0)).bg(p.border))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.muted_fg)
+                            .child(format!("Font for {host}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .child(self.menu_chip("hm_f_def", "Default", cx, move |this, cx| {
+                                this.set_site_font_rule(&h_def, None, cx);
+                            }))
+                            .child(self.menu_chip("hm_f_off", "Off", cx, move |this, cx| {
+                                this.set_site_font_rule(&h_off, Some("Off"), cx);
+                            }))
+                            .children({
+                                let mut chips = Vec::new();
+                                for &(name, _) in BUNDLED_FONTS {
+                                    let h = host.clone();
+                                    chips.push(self.menu_chip(
+                                        format!("hm_f_{name}"),
+                                        name,
+                                        cx,
+                                        move |this, cx| {
+                                            this.set_site_font_rule(&h, Some(name), cx);
+                                        },
+                                    ));
+                                }
+                                chips
+                            }),
+                    )
+            })
+            .child(div().h(px(1.0)).bg(p.border))
+            .child(self.menu_row("hm_newtab", "New tab", cx, |this, cx| {
+                this.open_new_tab(None, true, cx);
+            }))
+            .child(self.menu_row("hm_bm", "Bookmark this page", cx, |this, cx| {
+                this.hamburger_open = false;
+                this.sync_overlay_visibility();
+                this.toggle_bookmark_current(cx);
+            }))
+            .child(self.menu_row("hm_settings", "Settings", cx, |this, cx| {
+                this.open_settings_tab(cx);
+            }))
+    }
+
+    fn render_addr_context_menu(&self, x: f32, y: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(150.0))
+            .bg(p.panel_bg)
+            .border_1()
+            .border_color(p.border)
+            .rounded(px(6.0))
+            .shadow_lg()
+            .p(px(4.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(self.menu_row("ctx_cut", "Cut", cx, |this, cx| {
+                this.address_input.update(cx, |ti, cx| ti.cut(cx));
+                this.addr_ctx_menu = None;
+                this.sync_overlay_visibility();
+                cx.notify();
+            }))
+            .child(self.menu_row("ctx_copy", "Copy", cx, |this, cx| {
+                this.address_input.update(cx, |ti, cx| ti.copy(cx));
+                this.addr_ctx_menu = None;
+                this.sync_overlay_visibility();
+                cx.notify();
+            }))
+            .child(self.menu_row("ctx_paste", "Paste", cx, |this, cx| {
+                this.address_input.update(cx, |ti, cx| {
+                    ti.paste(cx);
+                });
+                this.addr_ctx_menu = None;
+                this.sync_overlay_visibility();
+                cx.notify();
+            }))
+            .child(self.menu_row("ctx_pastego", "Paste & Go", cx, |this, cx| {
+                let val = this.address_input.update(cx, |ti, cx| ti.paste(cx));
+                this.addr_ctx_menu = None;
+                this.sync_overlay_visibility();
+                this.navigate_from_bar(&val, cx);
+            }))
+            .child(div().h(px(1.0)).my(px(2.0)).bg(p.border))
+            .child(self.menu_row("ctx_selall", "Select All", cx, |this, cx| {
+                this.address_input.update(cx, |ti, cx| ti.select_all(cx));
+                this.addr_ctx_menu = None;
+                this.sync_overlay_visibility();
+                cx.notify();
+            }))
+    }
+
+    fn icon_btn(
+        &self,
+        id: &'static str,
+        icon_path: &'static str,
+        active: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let fg = if active { p.tab_selected_fg } else { p.chrome_fg };
+        div()
+            .id(id)
+            .w(px(self.density().tabstrip_btn))
+            .h(px(self.density().tabstrip_btn))
+            .rounded(px(4.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if active { p.accent } else { rgba(0x00000000) })
+            .cursor_pointer()
+            .hover(move |s| if active { s } else { s.bg(p.title_hover) })
+            .on_click(cx.listener(move |this, _, _w, cx| on_click(this, cx)))
+            .child(svg_icon(icon_path, self.density().tabstrip_icon, fg))
+    }
+
+    fn nav_btn(
+        &self,
+        id: &'static str,
+        icon_path: &'static str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let fg = if enabled { p.chrome_fg } else { p.muted_fg };
+        let d = self.density();
+        div()
+            .id(id)
+            .w(px(d.toolbar_btn))
+            .h(px(d.toolbar_btn))
+            .rounded(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(enabled, |this| {
+                this.cursor_pointer()
+                    .hover(move |s| s.bg(p.title_hover))
+                    .on_click(cx.listener(move |this, _, _w, cx| on_click(this, cx)))
+            })
+            .child(svg_icon(icon_path, d.toolbar_icon, fg))
+    }
+
+    fn menu_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .id(id)
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(4.0))
+            .text_size(px(12.0))
+            .text_color(p.chrome_fg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.title_hover))
+            .on_click(cx.listener(move |this, _, _w, cx| on_click(this, cx)))
+            .child(label)
+    }
+
+    fn menu_chip(
+        &self,
+        id: impl Into<SharedString>,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::AnyElement {
+        let p = self.palette;
+        div()
+            .id(id.into())
+            .px(px(7.0))
+            .py(px(3.0))
+            .rounded(px(4.0))
+            .bg(p.field_bg)
+            .border_1()
+            .border_color(p.border)
+            .text_size(px(11.0))
+            .text_color(p.chrome_fg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.title_hover))
+            .on_click(cx.listener(move |this, _, _w, cx| on_click(this, cx)))
+            .child(label)
+            .into_any_element()
+    }
+}
+
+impl Focusable for BrowserView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for BrowserView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_webview_bounds(window);
+        if self.pending_focus_address_bar {
+            self.pending_focus_address_bar = false;
+            win32::focus_window_hwnd(window);
+            if self.settings.show_toolbar {
+                self.address_input
+                    .update(cx, |ti, cx| ti.focus_and_select_all(window, cx));
+            } else {
+                self.hamburger_address_input
+                    .update(cx, |ti, cx| ti.focus_and_select_all(window, cx));
+            }
+        } else if self.pending_focus_window {
+            self.pending_focus_window = false;
+            win32::focus_window_hwnd(window);
+            window.focus(&self.focus_handle, cx);
+        }
+        let p = self.palette;
+        let settings_active = self.is_settings_active();
+        let show_horiz_tabs =
+            self.settings.tabs_enabled && self.settings.tab_layout_enum() == TabLayout::Horizontal;
+        let show_vert_tabs =
+            self.settings.tabs_enabled && self.settings.tab_layout_enum() == TabLayout::Vertical;
+        let show_bookmarks =
+            self.settings.show_bookmarks_bar && !settings_active && !self.bookmarks.is_empty();
+        let has_overlay = self.tabs_menu_open || self.hamburger_open || self.addr_ctx_menu.is_some();
+
+        div()
+            .id("browser_root")
+            .track_focus(&self.focus_handle)
+            .key_context("Browser")
+            .on_action(cx.listener(|this, _: &ReloadPage, _w, _cx| {
+                if !this.is_settings_active() {
+                    if let (Some(id), Some(wv)) = (this.active_tab_id, &this.webview) {
+                        wv.reload(id);
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusAddressBar, window, cx| {
+                if this.settings.show_toolbar {
+                    this.address_input
+                        .update(cx, |ti, cx| ti.focus_and_select_all(window, cx));
+                } else {
+                    this.hamburger_open = true;
+                    this.sync_overlay_visibility();
+                    this.hamburger_address_input
+                        .update(cx, |ti, cx| ti.focus_and_select_all(window, cx));
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReopenClosedTab, _w, cx| {
+                this.reopen_closed_tab(0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewTab, _w, cx| {
+                if this.settings.tabs_enabled {
+                    this.open_new_tab(None, true, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, _w, cx| {
+                if let Some(id) = this.active_tab_id {
+                    this.close_tab(id, cx);
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                if this.dragging_splitter {
+                    this.settings.tab_rail_width =
+                        clamp_rail_width(f32::from(ev.position.x) as f64);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                    if this.dragging_splitter {
+                        this.dragging_splitter = false;
+                        this.settings_svc.save(&this.settings);
+                        cx.notify();
+                    }
+                }),
+            )
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(p.window_bg)
+            .font_family(SharedString::from(self.settings.ui_font.clone()))
+            .when(!self.is_embedded(), |this| {
+                this.child(self.render_titlebar(window, cx))
+            })
+            .when(show_horiz_tabs, |this| {
+                this.child(self.render_horizontal_tabs(window, cx))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .w_full()
+                    .overflow_hidden()
+                    .when(show_vert_tabs, |this| {
+                        this.child(self.render_vertical_rail(cx))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .h_full()
+                            .overflow_hidden()
+                            .when(self.settings.show_toolbar, |this| {
+                                this.child(self.render_toolbar(cx))
+                            })
+                            .when(show_bookmarks, |this| {
+                                this.child(self.render_bookmarks_bar(cx))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .bg(p.window_bg)
+                                    .overflow_hidden()
+                                    .when(settings_active, |this| {
+                                        this.child(render_settings_page(self, cx))
+                                    }),
+                            ),
+                    ),
+            )
+            .when(has_overlay, |this| {
+                this.child(
+                    div()
+                        .id("overlay_backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _w, cx| {
+                                this.tabs_menu_open = false;
+                                this.hamburger_open = false;
+                                this.addr_ctx_menu = None;
+                                this.sync_overlay_visibility();
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
+            .when(self.tabs_menu_open, |this| {
+                this.child(self.render_tabs_menu(cx))
+            })
+            .when(self.hamburger_open, |this| {
+                this.child(self.render_hamburger_menu(cx))
+            })
+            .when_some(self.addr_ctx_menu, |this, (x, y)| {
+                this.child(self.render_addr_context_menu(x, y, cx))
+            })
+    }
+}

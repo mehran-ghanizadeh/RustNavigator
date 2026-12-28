@@ -1,0 +1,236 @@
+use gpui::Window;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+
+thread_local! {
+    static POPUP_CONTROLLERS: RefCell<HashMap<isize, ICoreWebView2Controller>> =
+        RefCell::new(HashMap::new());
+}
+
+pub fn register_popup_controller(hwnd: HWND, controller: ICoreWebView2Controller) {
+    POPUP_CONTROLLERS.with(|m| {
+        m.borrow_mut().insert(hwnd.0 as isize, controller);
+    });
+}
+
+pub fn close_popup_window(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+    POPUP_CONTROLLERS.with(|m| {
+        m.borrow_mut().remove(&(hwnd.0 as isize));
+    });
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+pub fn hwnd_from_window(window: &Window) -> Option<HWND> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
+pub fn is_ctrl_pressed() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
+    unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+pub fn is_shift_pressed() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+    unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Reclaims Win32 keyboard focus back to the GPUI parent HWND (needed after clicking inside a WebView2 child HWND).
+pub fn focus_window_hwnd(window: &Window) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    if let Some(hwnd) = hwnd_from_window(window) {
+        unsafe {
+            let _ = SetFocus(Some(hwnd));
+        }
+    }
+}
+
+pub fn create_popup_hwnd(width: i32, height: i32, title: &str) -> Option<HWND> {
+    use std::sync::Once;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, LoadCursorW, RegisterClassW, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+        CW_USEDEFAULT, IDC_ARROW, SW_SHOW, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        WS_VISIBLE,
+    };
+
+    static REGISTER: Once = Once::new();
+    let class_name: Vec<u16> = "RustNavigatorPopup\0".encode_utf16().collect();
+
+    unsafe {
+        let hinstance = GetModuleHandleW(None).ok()?;
+        REGISTER.call_once(|| {
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(popup_wnd_proc),
+                hInstance: hinstance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
+
+        let title_w: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            width.max(320),
+            height.max(240),
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .ok()?;
+        set_window_icon_from_resource(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        Some(hwnd)
+    }
+}
+
+unsafe extern "system" fn popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, GetClientRect, WM_DESTROY, WM_SIZE,
+    };
+
+    match msg {
+        WM_SIZE => {
+            let ctrl = POPUP_CONTROLLERS.with(|m| m.borrow().get(&(hwnd.0 as isize)).cloned());
+            if let Some(ctrl) = ctrl {
+                let mut rect = RECT::default();
+                if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
+                    let _ = unsafe { ctrl.SetBounds(rect) };
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let ctrl = POPUP_CONTROLLERS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
+            if let Some(ctrl) = ctrl {
+                let _ = unsafe { ctrl.Close() };
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+pub fn set_window_icon_from_resource(hwnd: HWND) {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
+        WM_SETICON,
+    };
+
+    unsafe {
+        let Ok(hinstance) = GetModuleHandleW(None) else {
+            return;
+        };
+        let res_id = PCWSTR(1usize as *const u16);
+        if let Ok(h_big) = LoadImageW(Some(hinstance.into()), res_id, IMAGE_ICON, 32, 32, LR_SHARED) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(h_big.0 as isize)),
+            );
+        }
+        if let Ok(h_small) = LoadImageW(
+            Some(hinstance.into()),
+            res_id,
+            IMAGE_ICON,
+            16,
+            16,
+            LR_SHARED | LR_DEFAULTSIZE,
+        ) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(h_small.0 as isize)),
+            );
+        }
+    }
+}
+
+/// Reparents the GPUI top-level HWND into a Visual Studio Win32 container HWND as a borderless WS_CHILD.
+pub fn reparent_into_container(hwnd: HWND, parent_hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowLongPtrW, MoveWindow, SetParent, SetWindowLongPtrW, SetWindowPos,
+        GWL_EXSTYLE, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, WS_BORDER,
+        WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW,
+        WS_EX_CLIENTEDGE, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME, WS_VISIBLE,
+    };
+
+    if parent_hwnd == 0 {
+        return;
+    }
+    let parent = HWND(parent_hwnd as *mut _);
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let strip = WS_POPUP.0
+            | WS_CAPTION.0
+            | WS_THICKFRAME.0
+            | WS_SYSMENU.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0
+            | WS_BORDER.0
+            | WS_DLGFRAME.0;
+        let new_style = (style & !strip) | WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let strip_ex = WS_EX_APPWINDOW.0 | WS_EX_WINDOWEDGE.0 | WS_EX_CLIENTEDGE.0;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex_style & !strip_ex) as isize);
+
+        let _ = SetParent(hwnd, Some(parent));
+
+        let mut rc = RECT::default();
+        if GetClientRect(parent, &mut rc).is_ok() {
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = MoveWindow(hwnd, 0, 0, w, h, true);
+        }
+    }
+}
+
+/// Resizes an embedded child HWND to the given physical pixel dimensions.
+pub fn resize_hwnd(hwnd: HWND, width: i32, height: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::MoveWindow;
+    let w = width.max(1);
+    let h = height.max(1);
+    unsafe {
+        let _ = MoveWindow(hwnd, 0, 0, w, h, true);
+    }
+}

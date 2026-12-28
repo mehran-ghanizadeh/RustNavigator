@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CommandTable xmlns="http://schemas.microsoft.com/VisualStudio/2005-10-18/CommandTable" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+
+  <Extern href="stdidcmd.h" />
+  <Extern href="vsshlids.h" />
+
+  <Commands package="guidBrowserPackage">
+
+    <Groups>
+      <Group guid="guidBrowserCmdSet" id="ViewMenuGroup" priority="0x0600">
+        <Parent guid="guidSHLMainMenu" id="IDM_VS_MENU_VIEW" />
+      </Group>
+      <Group guid="guidBrowserCmdSet" id="OtherWindowsGroup" priority="0x0100">
+        <Parent guid="guidSHLMainMenu" id="IDG_VS_WNDO_OTRWNDWS1" />
+      </Group>
+    </Groups>
+
+    <Buttons>
+      <Button guid="guidBrowserCmdSet" id="cmdidShowBrowser" priority="0x0100" type="Button">
+        <Parent guid="guidBrowserCmdSet" id="ViewMenuGroup" />
+        <Icon guid="guidImages" id="bmpBrowser" />
+        <CommandFlag>IconAndText</CommandFlag>
+        <Strings>
+          <ButtonText>RustNavigator</ButtonText>
+          <MenuText>&amp;RustNavigator</MenuText>
+        </Strings>
+      </Button>
+    </Buttons>
+
+    <Bitmaps>
+      <Bitmap guid="guidImages" href="Resources\rustnavigator-16.png" usedList="bmpBrowser" />
+    </Bitmaps>
+
+  </Commands>
+
+  <CommandPlacements>
+    <CommandPlacement guid="guidBrowserCmdSet" id="cmdidShowBrowser" priority="0x0100">
+      <Parent guid="guidBrowserCmdSet" id="OtherWindowsGroup" />
+    </CommandPlacement>
+  </CommandPlacements>
+
+  <Symbols>
+    <GuidSymbol name="guidBrowserPackage" value="{aab9c52d-cf4b-4b02-8a7f-2a45f3a9a181}" />
+    <GuidSymbol name="guidBrowserCmdSet" value="{d536e6d1-f9de-47a4-b90e-1dc20519cbe3}">
+      <IDSymbol name="ViewMenuGroup" value="0x1020" />
+      <IDSymbol name="OtherWindowsGroup" value="0x1021" />
+      <IDSymbol name="cmdidShowBrowser" value="0x0100" />
+    </GuidSymbol>
+    <GuidSymbol name="guidImages" value="{2862cc11-d508-4da5-a2eb-10495529a902}">
+      <IDSymbol name="bmpBrowser" value="1" />
+    </GuidSymbol>
+  </Symbols>
+
+</CommandTable>

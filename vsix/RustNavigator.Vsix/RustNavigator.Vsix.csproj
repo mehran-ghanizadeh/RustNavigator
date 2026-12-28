@@ -1,0 +1,100 @@
+<Project>
+
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <RootNamespace>RustNavigator.Vsix</RootNamespace>
+    <AssemblyName>RustNavigator.Vsix</AssemblyName>
+    <LangVersion>latest</LangVersion>
+    <UseWPF>true</UseWPF>
+
+    <GeneratePkgDefFile>true</GeneratePkgDefFile>
+    <RegisterWithCodebase>true</RegisterWithCodebase>
+    <CreateVsixContainer>true</CreateVsixContainer>
+    <DeployExtension>false</DeployExtension>
+    <IncludeAssemblyInVSIXContainer>true</IncludeAssemblyInVSIXContainer>
+    <IncludeDebugSymbolsInVSIXContainer>false</IncludeDebugSymbolsInVSIXContainer>
+    <IncludeDebugSymbolsInLocalVSIXDeployment>false</IncludeDebugSymbolsInLocalVSIXDeployment>
+    <CopyBuildOutputToOutputDirectory>true</CopyBuildOutputToOutputDirectory>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <NoWarn>$(NoWarn);VSSDK007</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.VisualStudio.SDK" Version="17.*" ExcludeAssets="runtime" />
+    <PackageReference Include="Microsoft.VSSDK.BuildTools" Version="17.*" PrivateAssets="all" GeneratePathProperty="true" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Design" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="source.extension.vsixmanifest">
+      <SubType>Designer</SubType>
+    </None>
+  </ItemGroup>
+
+  <ItemGroup>
+    <VSCTCompile Include="RustNavigator.Vsix.vsct">
+      <ResourceName>Menus.ctmenu</ResourceName>
+    </VSCTCompile>
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Update="VSPackage.resx">
+      <MergeWithCTO>true</MergeWithCTO>
+      <Generator></Generator>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Remove="Resources\*.png" />
+    <None Remove="rustnavigator.imagemanifest" />
+
+    <Resource Include="Resources\rustnavigator-16.png" />
+    <Resource Include="Resources\rustnavigator-20.png" />
+    <Resource Include="Resources\rustnavigator-24.png" />
+    <Resource Include="Resources\rustnavigator-32.png" />
+    <Resource Include="Resources\rustnavigator-48.png" />
+
+    <Content Include="Resources\rustnavigator-128.png">
+      <IncludeInVSIX>true</IncludeInVSIX>
+      <VSIXSubPath>Resources</VSIXSubPath>
+    </Content>
+    <Content Include="Resources\rustnavigator-256.png">
+      <IncludeInVSIX>true</IncludeInVSIX>
+      <VSIXSubPath>Resources</VSIXSubPath>
+    </Content>
+
+    <Content Include="rustnavigator.imagemanifest">
+      <IncludeInVSIX>true</IncludeInVSIX>
+    </Content>
+  </ItemGroup>
+
+  <!-- Bundle the compiled single-file RustNavigator.exe inside App\ in the .vsix package -->
+  <PropertyGroup>
+    <RustNavigatorExePath Condition="'$(RustNavigatorExePath)' == ''">$(MSBuildProjectDirectory)\..\..\target\release\RustNavigator.exe</RustNavigatorExePath>
+  </PropertyGroup>
+
+  <Target Name="IncludeRustNavigatorPayload" BeforeTargets="GetVsixSourceItems">
+    <Error Condition="!Exists('$(RustNavigatorExePath)')" Text="RustNavigator.exe not found at '$(RustNavigatorExePath)'. Run 'cargo build --release' first." />
+    <ItemGroup>
+      <VSIXSourceItem Include="$(RustNavigatorExePath)">
+        <VSIXSubPath>App</VSIXSubPath>
+      </VSIXSourceItem>
+    </ItemGroup>
+  </Target>
+
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
+
+  <!-- VSSDK targets imported AFTER SDK targets so $(TargetPath) is set when VSSDK
+       property defaults evaluate. -->
+  <Import Project="$(PkgMicrosoft_VSSDK_BuildTools)\tools\vssdk\Microsoft.VsSDK.targets"
+          Condition="Exists('$(PkgMicrosoft_VSSDK_BuildTools)\tools\vssdk\Microsoft.VsSDK.targets')" />
+
+  <Target Name="VsixOnBuild" AfterTargets="Build"
+          DependsOnTargets="GeneratePkgDef;CopyPkgDef;CreateVsixContainer" />
+
+</Project>

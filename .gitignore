@@ -1,0 +1,43 @@
+# ---- Rust ----
+/target/
+**/target/
+**/*.rs.bk
+
+# Machine-local Cargo settings (e.g. a custom target-dir). Kept out of the
+# repository so a fresh clone builds with Cargo's default ./target directory.
+.cargo/config.toml
+
+# ---- .NET / Visual Studio VSIX ----
+# Built .vsix packages. On case-insensitive Windows, *.vsix also matches the
+# vsix/ source folder and the RustNavigator.Vsix project folder, so those
+# directories are re-included right after it; build-output rules follow below.
+*.vsix
+!/vsix/
+!/vsix/**/
+vsix/**/bin/
+vsix/**/obj/
+vsix/**/.vs/
+vsix/**/packages/
+vsix/**/App/RustNavigator.exe
+*.user
+*.suo
+.vs/
+
+# ---- Runtime / local artifacts ----
+*.exe
+*.dll
+*.pdb
+*.settings.json
+settings.json
+bookmarks.json
+history.json
+downloads.json
+crash.log
+*.bak
+*.log
+
+# ---- Editors / OS ----
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini
