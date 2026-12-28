@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to create or update'
+        required: false
+        default: 'v1.0.0'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Resolve release tag
+        id: tag
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.release_tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v1.0.0" }
+          $tag = $tag.Trim()
+          if ($tag -notmatch '^v[0-9A-Za-z._-]+$') { throw "Invalid release tag: $tag" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release tag: $tag"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build RustNavigator.exe
+        run: cargo build --release
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build RustNavigator.vsix
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD "target\release\RustNavigator.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          # The VSIX project bundles target\release\RustNavigator.exe by default
+          # (RustNavigatorExePath), so no copy is needed.
+          msbuild vsix\RustNavigator.Vsix\RustNavigator.Vsix.csproj -restore -p:Configuration=Release -p:DeployExtension=false -p:RustNavigatorExePath="$exe" -m
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild failed with exit code $LASTEXITCODE" }
+
+      - name: Stage release assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item "target\release\RustNavigator.exe" "release-assets\RustNavigator.exe" -Force
+          $vsix = Get-ChildItem -Path "vsix\RustNavigator.Vsix\bin\Release" -Recurse -Filter *.vsix |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $vsix) { throw "No .vsix produced under vsix\RustNavigator.Vsix\bin\Release" }
+          Copy-Item $vsix.FullName "release-assets\RustNavigator.vsix" -Force
+          Get-ChildItem release-assets | Format-Table Name, Length -AutoSize
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          $assets = @("release-assets\RustNavigator.exe", "release-assets\RustNavigator.vsix")
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG @assets --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+            gh release create $env:TAG @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "RustNavigator $env:TAG" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Publishing release $env:TAG failed" }
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY
