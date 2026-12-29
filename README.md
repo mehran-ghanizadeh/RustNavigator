@@ -2,6 +2,8 @@
 
 **RustNavigator** is a fast, standalone web browser for Windows, built with **Rust**, [GPUI](https://www.gpui.rs/) and **Microsoft Edge WebView2**. It also ships as an optional **Visual Studio extension (VSIX)** that hosts the same browser in a dockable tool window and follows the active Visual Studio theme.
 
+See the [Changelog](CHANGELOG.md) for release history.
+
 The application is a single self-contained `.exe`: icons, UI fonts and Persian web fonts are embedded in the binary, so no extra files are needed next to it.
 
 ## Features
