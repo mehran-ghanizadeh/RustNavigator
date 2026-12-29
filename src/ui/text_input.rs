@@ -13,7 +13,11 @@ use std::time::Duration;
 pub enum TextInputEvent {
     Changed(String),
     Submitted(String),
+    ShiftSubmit(String),
     CtrlSubmit(String),
+    Escape,
+    ArrowUp,
+    ArrowDown,
     RightClicked { x: f32, y: f32 },
 }
 
@@ -309,10 +313,21 @@ impl TextInput {
                 self.cursor_visible = true;
                 if ctrl {
                     cx.emit(TextInputEvent::CtrlSubmit(self.value.clone()));
+                } else if shift {
+                    cx.emit(TextInputEvent::ShiftSubmit(self.value.clone()));
                 } else {
                     cx.emit(TextInputEvent::Submitted(self.value.clone()));
                 }
                 cx.notify();
+            }
+            "escape" => {
+                cx.emit(TextInputEvent::Escape);
+            }
+            "up" => {
+                cx.emit(TextInputEvent::ArrowUp);
+            }
+            "down" => {
+                cx.emit(TextInputEvent::ArrowDown);
             }
             "backspace" => {
                 if self.delete_selection() {

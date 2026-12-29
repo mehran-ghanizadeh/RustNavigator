@@ -10,6 +10,8 @@ pub struct StoragePaths {
     pub bookmarks_file: PathBuf,
     pub history_file: PathBuf,
     pub downloads_file: PathBuf,
+    pub session_file: PathBuf,
+    pub zoom_file: PathBuf,
     pub fonts_dir: PathBuf,
     pub webview_profile_dir: PathBuf,
 }
@@ -48,6 +50,8 @@ impl StoragePaths {
             bookmarks_file: data_dir.join("bookmarks.json"),
             history_file: data_dir.join("history.json"),
             downloads_file: data_dir.join("downloads.json"),
+            session_file: data_dir.join("session.json"),
+            zoom_file: data_dir.join("zoom.json"),
             fonts_dir: data_dir.join("fonts"),
             webview_profile_dir: data_dir.join("WebView2"),
             data_dir,
@@ -113,6 +117,8 @@ mod tests {
         assert_ne!(def.webview_profile_dir, emb.webview_profile_dir);
         assert!(emb.data_dir.ends_with("embedded"));
         assert!(emb.settings_file.starts_with(&emb.data_dir));
+        assert_ne!(def.session_file, emb.session_file);
+        assert!(emb.session_file.starts_with(&emb.data_dir));
     }
 
     use super::*;

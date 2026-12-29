@@ -1,11 +1,14 @@
 use crate::core::models::{
     AppSettings, BookmarkEntry, DownloadRecord, DownloadState, HistoryEntry, IpProxyType,
-    ProxyMode, TabLayout, ThemeMode, UiDensity, WebFontRule,
+    ProxyMode, SavedTab, SessionData, StartupBehavior, TabLayout, ThemeMode, UiDensity,
+    WebFontRule,
 };
 use crate::core::services::{
-    ensure_fonts_seeded, fetch_favicon_base64, BookmarksService, DownloadsService, HistoryService,
-    SettingsService,
+    ensure_fonts_seeded, fetch_favicon_base64, zoom_in, zoom_out, BookmarksService,
+    DownloadsService, HistoryService, SessionService, SettingsService, ZoomService,
 };
+use crate::core::suggestions::{compute_suggestions, AddressSuggestion};
+use crate::core::updater::{self, UpdateInfo};
 use crate::core::storage::StoragePaths;
 use crate::core::tab_strip::{
     clamp_rail_width, item_extent, max_offset, HORIZONTAL_TAB_MAX, HORIZONTAL_TAB_MIN,
@@ -16,9 +19,10 @@ use crate::platform::theme::{is_valid_hex_color, ThemePalette};
 use crate::platform::ipc::{EmbedConfig, IpcClient, IpcCommand, IpcOutbound};
 use crate::platform::{dpapi, win32};
 use crate::ui::icons::{
-    svg_icon, ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_CHEVRON_DOWN, ICON_COPY,
-    ICON_CORNER_DOWN_LEFT, ICON_GLOBE, ICON_HOME, ICON_MINUS, ICON_MORE_VERTICAL, ICON_PLUS,
-    ICON_ROTATE_CW, ICON_SETTINGS, ICON_SQUARE, ICON_STAR, ICON_STAR_FILLED, ICON_X,
+    svg_icon, ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
+    ICON_COPY, ICON_CORNER_DOWN_LEFT, ICON_GLOBE, ICON_HOME,
+    ICON_MINUS, ICON_MORE_VERTICAL, ICON_PLUS, ICON_ROTATE_CW, ICON_SEARCH, ICON_SETTINGS,
+    ICON_SQUARE, ICON_STAR, ICON_STAR_FILLED, ICON_X,
 };
 use crate::ui::settings_view::render_settings_page;
 use crate::ui::text_input::{TextInput, TextInputEvent};
@@ -37,8 +41,28 @@ use std::time::{Duration, Instant};
 
 actions!(
     browser,
-    [ReloadPage, FocusAddressBar, ReopenClosedTab, NewTab, CloseTab]
+    [
+        ReloadPage,
+        FocusAddressBar,
+        ReopenClosedTab,
+        NewTab,
+        CloseTab,
+        OpenFindBar,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        OpenDevTools
+    ]
 );
+
+#[derive(Debug, Clone)]
+enum UpdateMsg {
+    Checked {
+        manual: bool,
+        result: Result<Option<UpdateInfo>, String>,
+    },
+    InstallFailed(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -85,6 +109,8 @@ pub struct BrowserTab {
     pub favicon_png: Option<Vec<u8>>,
     pub favicon_img: Option<Arc<gpui::Image>>,
     pub pending_http_fallback: Option<String>,
+    pub pinned: bool,
+    pub zoom: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +122,9 @@ pub struct ClosedTabEntry {
 const TITLE_PNG: &[u8] = include_bytes!("../../assets/title_32.png");
 const MAX_CLOSED_TABS: usize = 15;
 const TAB_ACCENT_LINE_H: f32 = 2.0;
+const FIND_BAR_H: f32 = 34.0;
+const UPDATE_BANNER_H: f32 = 34.0;
+const NOTICE_BAR_H: f32 = 28.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct DensityMetrics {
@@ -165,6 +194,9 @@ pub struct BrowserView {
     bookmarks_svc: BookmarksService,
     pub(crate) history_svc: HistoryService,
     downloads_svc: DownloadsService,
+    session_svc: SessionService,
+    zoom_svc: ZoomService,
+    site_zooms: HashMap<String, f64>,
 
     pub(crate) settings: AppSettings,
     pub(crate) palette: ThemePalette,
@@ -184,7 +216,31 @@ pub struct BrowserView {
     pub(crate) ui_font_dropdown_open: bool,
     pub(crate) ui_font_scroll_y: f32,
     pending_focus_address_bar: bool,
+    pending_focus_find_bar: bool,
     pending_focus_window: bool,
+
+    // Find in page
+    find_bar_open: bool,
+    find_input: Entity<TextInput>,
+    find_active_match: i32,
+    find_match_count: i32,
+
+    // Address bar suggestions
+    addr_suggestions: Vec<AddressSuggestion>,
+    addr_suggestions_open: bool,
+    addr_suggestion_idx: Option<usize>,
+
+    // Action toast notice (screenshot/PDF)
+    action_notice: Option<(String, Instant)>,
+
+    // Auto-update (standalone only)
+    update_available: Option<UpdateInfo>,
+    update_dismissed: bool,
+    pub(crate) update_checking: bool,
+    pub(crate) update_downloading: bool,
+    pub(crate) update_status: String,
+    update_tx: crossbeam_channel::Sender<UpdateMsg>,
+    update_rx: Receiver<UpdateMsg>,
 
     tabs_menu_open: bool,
     hamburger_open: bool,
@@ -244,6 +300,9 @@ impl BrowserView {
         let bookmarks_svc = BookmarksService::new(&paths);
         let history_svc = HistoryService::new(&paths);
         let downloads_svc = DownloadsService::new(&paths);
+        let session_svc = SessionService::new(&paths);
+        let zoom_svc = ZoomService::new(&paths);
+        let site_zooms = zoom_svc.load();
 
         let settings = settings_svc.load();
         let palette = if embed.is_embedded() {
@@ -284,6 +343,7 @@ impl BrowserView {
         }
 
         let (wv_tx, wv_rx) = unbounded();
+        let (update_tx, update_rx) = unbounded();
 
         let init_density = DensityMetrics::for_density(settings.ui_density);
         let address_input = cx.new(|cx| {
@@ -295,6 +355,11 @@ impl BrowserView {
             TextInput::new("Search or enter address", palette, cx)
                 .with_select_all_on_focus(true)
                 .with_height(28.0)
+        });
+        let find_input = cx.new(|cx| {
+            TextInput::new("Find in page...", palette, cx)
+                .with_select_all_on_focus(true)
+                .with_height(24.0)
         });
         let accent_input = cx.new(|cx| {
             let mut ti = TextInput::new("#0078D4", palette, cx).with_height(26.0);
@@ -345,19 +410,97 @@ impl BrowserView {
 
         cx.subscribe(&address_input, |this, _input, ev, cx| match ev {
             TextInputEvent::Submitted(raw) => {
+                let chosen = this
+                    .addr_suggestion_idx
+                    .and_then(|idx| this.addr_suggestions.get(idx))
+                    .map(|s| s.url.clone());
+                this.close_addr_suggestions();
+                if let Some(url) = chosen {
+                    this.navigate_input_with_mode(&url, false, cx);
+                } else {
+                    this.navigate_input_with_mode(raw, false, cx);
+                }
+            }
+            TextInputEvent::ShiftSubmit(raw) => {
+                this.close_addr_suggestions();
                 this.navigate_input_with_mode(raw, false, cx);
             }
             TextInputEvent::CtrlSubmit(raw) => {
+                this.close_addr_suggestions();
                 this.navigate_input_with_mode(raw, true, cx);
             }
+            TextInputEvent::Changed(raw) => {
+                this.update_addr_suggestions(raw, cx);
+            }
+            TextInputEvent::ArrowDown => {
+                if this.addr_suggestions_open && !this.addr_suggestions.is_empty() {
+                    let len = this.addr_suggestions.len();
+                    this.addr_suggestion_idx = Some(match this.addr_suggestion_idx {
+                        None => 0,
+                        Some(i) => (i + 1) % len,
+                    });
+                    cx.notify();
+                }
+            }
+            TextInputEvent::ArrowUp => {
+                if this.addr_suggestions_open && !this.addr_suggestions.is_empty() {
+                    let len = this.addr_suggestions.len();
+                    this.addr_suggestion_idx = match this.addr_suggestion_idx {
+                        None => Some(len - 1),
+                        Some(0) => None,
+                        Some(i) => Some(i - 1),
+                    };
+                    cx.notify();
+                }
+            }
+            TextInputEvent::Escape => {
+                if this.addr_suggestions_open {
+                    this.close_addr_suggestions();
+                    cx.notify();
+                }
+            }
             TextInputEvent::RightClicked { x, y } => {
+                this.addr_suggestions_open = false;
                 this.addr_ctx_menu = Some((*x, *y));
                 this.tabs_menu_open = false;
                 this.hamburger_open = false;
                 this.sync_overlay_visibility();
                 cx.notify();
             }
-            TextInputEvent::Changed(_) => {}
+        })
+        .detach();
+
+        cx.subscribe(&find_input, |this, _input, ev, cx| match ev {
+            TextInputEvent::Changed(term) => {
+                if term.is_empty() {
+                    this.find_active_match = 0;
+                    this.find_match_count = 0;
+                }
+                if let (Some(id), Some(wv)) = (this.active_tab_id, &this.webview) {
+                    if !this.is_settings_active() {
+                        wv.find_start(id, term);
+                    }
+                }
+                cx.notify();
+            }
+            TextInputEvent::Submitted(_) => {
+                if let (Some(id), Some(wv)) = (this.active_tab_id, &this.webview) {
+                    if !this.is_settings_active() {
+                        wv.find_next(id);
+                    }
+                }
+            }
+            TextInputEvent::ShiftSubmit(_) => {
+                if let (Some(id), Some(wv)) = (this.active_tab_id, &this.webview) {
+                    if !this.is_settings_active() {
+                        wv.find_previous(id);
+                    }
+                }
+            }
+            TextInputEvent::Escape => {
+                this.close_find_bar(cx);
+            }
+            _ => {}
         })
         .detach();
 
@@ -413,6 +556,9 @@ impl BrowserView {
             bookmarks_svc,
             history_svc,
             downloads_svc,
+            session_svc,
+            zoom_svc,
+            site_zooms,
             settings,
             palette,
             tabs: Vec::new(),
@@ -429,7 +575,23 @@ impl BrowserView {
             ui_font_dropdown_open: false,
             ui_font_scroll_y: 0.0,
             pending_focus_address_bar: false,
+            pending_focus_find_bar: false,
             pending_focus_window: false,
+            find_bar_open: false,
+            find_input,
+            find_active_match: 0,
+            find_match_count: 0,
+            addr_suggestions: Vec::new(),
+            addr_suggestions_open: false,
+            addr_suggestion_idx: None,
+            action_notice: None,
+            update_available: None,
+            update_dismissed: false,
+            update_checking: false,
+            update_downloading: false,
+            update_status: String::new(),
+            update_tx,
+            update_rx,
             tabs_menu_open: false,
             hamburger_open: false,
             addr_ctx_menu: None,
@@ -462,7 +624,48 @@ impl BrowserView {
             wv_rx,
         };
 
-        view.open_new_tab(Some(home), true, cx);
+        let restored = if view.settings.startup_behavior == StartupBehavior::Restore {
+            let saved = view.session_svc.load();
+            let valid_tabs: Vec<SavedTab> = saved
+                .tabs
+                .into_iter()
+                .filter(|t| !t.url.trim().is_empty() && !t.url.starts_with("about:settings"))
+                .collect();
+            if !valid_tabs.is_empty() {
+                let active_idx = saved.active_index.min(valid_tabs.len() - 1);
+                for (i, st) in valid_tabs.into_iter().enumerate() {
+                    view.open_new_tab_with_meta(
+                        Some(st.url),
+                        if st.title.trim().is_empty() {
+                            None
+                        } else {
+                            Some(st.title)
+                        },
+                        st.pinned,
+                        i == active_idx,
+                        cx,
+                    );
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !restored {
+            view.open_new_tab(Some(home), true, cx);
+        }
+
+        // Automatic daily update check (standalone only)
+        if !view.is_embedded()
+            && view.settings.auto_check_updates
+            && updater::should_auto_check(view.settings.last_update_check_utc, Utc::now())
+        {
+            view.settings.last_update_check_utc = Some(Utc::now());
+            view.settings_svc.save(&view.settings);
+            view.trigger_update_check(false, cx);
+        }
 
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
@@ -478,6 +681,7 @@ impl BrowserView {
             let ok = this.update(cx, |view, cx| {
                 view.drain_webview_events(cx);
                 view.drain_ipc_commands(cx);
+                view.drain_update_events(cx);
             });
             if ok.is_err() {
                 break;
@@ -597,7 +801,12 @@ impl BrowserView {
         while let Ok(ev) = self.wv_rx.try_recv() {
             changed = true;
             match ev {
-                WebViewEvent::EnvironmentReady | WebViewEvent::TabReady { .. } => {}
+                WebViewEvent::EnvironmentReady => {}
+                WebViewEvent::TabReady { tab_id } => {
+                    if let Some(url) = self.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()) {
+                        self.apply_host_zoom_for_tab(tab_id, &url);
+                    }
+                }
                 WebViewEvent::TitleChanged { tab_id, title } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.title = if title.trim().is_empty() {
@@ -609,6 +818,7 @@ impl BrowserView {
                     if self.active_tab_id == Some(tab_id) {
                         self.notify_ipc_title();
                     }
+                    self.save_session();
                 }
                 WebViewEvent::UrlChanged {
                     tab_id,
@@ -621,6 +831,7 @@ impl BrowserView {
                         tab.can_go_back = can_go_back;
                         tab.can_go_forward = can_go_forward;
                     }
+                    self.apply_host_zoom_for_tab(tab_id, &url);
                     if self.active_tab_id == Some(tab_id) && !self.is_settings_active() {
                         self.last_browsed_host = extract_host(&url);
                         self.address_input
@@ -631,6 +842,7 @@ impl BrowserView {
                             ipc.send(&IpcOutbound::UrlChanged { url });
                         }
                     }
+                    self.save_session();
                 }
                 WebViewEvent::NavigationStarting { tab_id, url } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -853,7 +1065,51 @@ impl BrowserView {
                     WebViewShortcut::ReopenClosedTab => {
                         self.reopen_closed_tab(0, cx);
                     }
+                    WebViewShortcut::FindInPage => {
+                        self.open_find_bar(cx);
+                    }
+                    WebViewShortcut::ZoomIn => {
+                        self.step_zoom_in(cx);
+                    }
+                    WebViewShortcut::ZoomOut => {
+                        self.step_zoom_out(cx);
+                    }
+                    WebViewShortcut::ZoomReset => {
+                        self.reset_zoom(cx);
+                    }
+                    WebViewShortcut::DevTools => {
+                        self.open_devtools_current();
+                    }
                 },
+                WebViewEvent::FindResult {
+                    tab_id,
+                    active_match,
+                    match_count,
+                } => {
+                    if self.active_tab_id == Some(tab_id) {
+                        self.find_active_match = active_match;
+                        self.find_match_count = match_count;
+                    }
+                }
+                WebViewEvent::ZoomFactorChanged { tab_id, zoom } => {
+                    let host = if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.zoom = zoom;
+                        extract_host(&tab.url)
+                    } else {
+                        String::new()
+                    };
+                    if !host.is_empty() {
+                        self.zoom_svc.set_host_zoom(
+                            &mut self.site_zooms,
+                            &host,
+                            zoom,
+                            self.settings.default_zoom,
+                        );
+                    }
+                }
+                WebViewEvent::ActionNotice(msg) => {
+                    self.action_notice = Some((msg, Instant::now()));
+                }
             }
         }
         if changed {
@@ -872,13 +1128,27 @@ impl BrowserView {
         activate: bool,
         cx: &mut Context<Self>,
     ) {
+        self.open_new_tab_with_meta(url, None, false, activate, cx);
+    }
+
+    fn open_new_tab_with_meta(
+        &mut self,
+        url: Option<String>,
+        title: Option<String>,
+        pinned: bool,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) {
         let target_url = url.unwrap_or_else(|| self.settings.home_page.clone());
+        let host = extract_host(&target_url);
+        let init_zoom =
+            ZoomService::zoom_for_host(&self.site_zooms, &host, self.settings.default_zoom);
         let id = self.next_tab_id;
         self.next_tab_id += 1;
 
         self.tabs.push(BrowserTab {
             id,
-            title: "New Tab".to_string(),
+            title: title.unwrap_or_else(|| "New Tab".to_string()),
             url: target_url.clone(),
             is_settings: false,
             is_loading: true,
@@ -888,6 +1158,8 @@ impl BrowserView {
             favicon_png: None,
             favicon_img: None,
             pending_http_fallback: None,
+            pinned,
+            zoom: init_zoom,
         });
 
         if activate {
@@ -936,6 +1208,8 @@ impl BrowserView {
             favicon_png: None,
             favicon_img: None,
             pending_http_fallback: None,
+            pinned: false,
+            zoom: 1.0,
         });
         self.activate_tab(id, cx);
     }
@@ -980,6 +1254,7 @@ impl BrowserView {
             }
         }
         self.sync_overlay_visibility();
+        self.save_session();
         cx.notify();
     }
 
@@ -1017,6 +1292,7 @@ impl BrowserView {
                 self.activate_tab(next_id, cx);
                 return;
             }
+            self.save_session();
             cx.notify();
         }
     }
@@ -1127,6 +1403,7 @@ impl BrowserView {
         for input in [
             &self.address_input,
             &self.hamburger_address_input,
+            &self.find_input,
             &self.accent_input,
             &self.proxy_host_input,
             &self.proxy_port_input,
@@ -1275,11 +1552,535 @@ impl BrowserView {
         cx.notify();
     }
 
+
+    fn save_session(&self) {
+        let mut saved_tabs = Vec::new();
+        let mut active_index = 0usize;
+        for tab in &self.tabs {
+            if tab.is_settings || tab.url.trim().is_empty() {
+                continue;
+            }
+            if self.active_tab_id == Some(tab.id) {
+                active_index = saved_tabs.len();
+            }
+            saved_tabs.push(SavedTab {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                pinned: tab.pinned,
+            });
+        }
+        if !saved_tabs.is_empty() {
+            self.session_svc.save(&SessionData {
+                tabs: saved_tabs,
+                active_index,
+            });
+        }
+    }
+
+    fn apply_host_zoom_for_tab(&mut self, tab_id: u64, url: &str) {
+        let host = extract_host(url);
+        let desired =
+            ZoomService::zoom_for_host(&self.site_zooms, &host, self.settings.default_zoom);
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if (tab.zoom - desired).abs() > 0.005 {
+                tab.zoom = desired;
+                if let Some(ref wv) = self.webview {
+                    wv.set_tab_zoom(tab_id, desired);
+                }
+            }
+        }
+    }
+
+    fn set_active_tab_zoom(&mut self, new_zoom: f64, cx: &mut Context<Self>) {
+        if self.is_settings_active() {
+            return;
+        }
+        let Some(tab_id) = self.active_tab_id else {
+            return;
+        };
+        let host = if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.zoom = new_zoom;
+            extract_host(&tab.url)
+        } else {
+            return;
+        };
+        if let Some(ref wv) = self.webview {
+            wv.set_tab_zoom(tab_id, new_zoom);
+        }
+        if !host.is_empty() {
+            self.zoom_svc.set_host_zoom(
+                &mut self.site_zooms,
+                &host,
+                new_zoom,
+                self.settings.default_zoom,
+            );
+        }
+        cx.notify();
+    }
+
+    fn step_zoom_in(&mut self, cx: &mut Context<Self>) {
+        let cur = self.active_tab().map(|t| t.zoom).unwrap_or(1.0);
+        self.set_active_tab_zoom(zoom_in(cur), cx);
+    }
+
+    fn step_zoom_out(&mut self, cx: &mut Context<Self>) {
+        let cur = self.active_tab().map(|t| t.zoom).unwrap_or(1.0);
+        self.set_active_tab_zoom(zoom_out(cur), cx);
+    }
+
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.set_active_tab_zoom(1.0, cx);
+    }
+
+    fn open_find_bar(&mut self, cx: &mut Context<Self>) {
+        if self.is_settings_active() {
+            return;
+        }
+        self.find_bar_open = true;
+        self.pending_focus_find_bar = true;
+        let current = self.find_input.read(cx).value().to_string();
+        if !current.is_empty() {
+            if let (Some(id), Some(wv)) = (self.active_tab_id, &self.webview) {
+                wv.find_start(id, &current);
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_find_bar(&mut self, cx: &mut Context<Self>) {
+        self.find_bar_open = false;
+        self.find_active_match = 0;
+        self.find_match_count = 0;
+        if let (Some(id), Some(wv)) = (self.active_tab_id, &self.webview) {
+            wv.find_stop(id);
+        }
+        cx.notify();
+    }
+
+    fn update_addr_suggestions(&mut self, query: &str, cx: &mut Context<Self>) {
+        let list = compute_suggestions(query, &self.bookmarks, &self.history, 8);
+        self.addr_suggestions_open = !list.is_empty();
+        self.addr_suggestions = list;
+        self.addr_suggestion_idx = None;
+        self.sync_overlay_visibility();
+        cx.notify();
+    }
+
+    fn close_addr_suggestions(&mut self) {
+        if self.addr_suggestions_open || !self.addr_suggestions.is_empty() {
+            self.addr_suggestions_open = false;
+            self.addr_suggestions.clear();
+            self.addr_suggestion_idx = None;
+            self.sync_overlay_visibility();
+        }
+    }
+
+    fn open_devtools_current(&mut self) {
+        if !self.is_settings_active() {
+            if let (Some(id), Some(wv)) = (self.active_tab_id, &self.webview) {
+                wv.open_devtools(id);
+            }
+        }
+    }
+
+    fn save_screenshot_current(&mut self, cx: &mut Context<Self>) {
+        self.hamburger_open = false;
+        self.sync_overlay_visibility();
+        if self.is_settings_active() {
+            return;
+        }
+        let Some(id) = self.active_tab_id else {
+            return;
+        };
+        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let default_name = format!("screenshot-{ts}.png");
+        let owner = self
+            .own_hwnd
+            .map(|h| windows::Win32::Foundation::HWND(h as *mut _));
+        if let Some(path) = win32::save_file_dialog(
+            owner,
+            "Save screenshot",
+            &default_name,
+            "PNG Image (*.png)",
+            "png",
+        ) {
+            if let Some(ref wv) = self.webview {
+                wv.capture_screenshot(id, path);
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_pdf_current(&mut self, cx: &mut Context<Self>) {
+        self.hamburger_open = false;
+        self.sync_overlay_visibility();
+        if self.is_settings_active() {
+            return;
+        }
+        let Some(id) = self.active_tab_id else {
+            return;
+        };
+        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let default_name = format!("page-{ts}.pdf");
+        let owner = self
+            .own_hwnd
+            .map(|h| windows::Win32::Foundation::HWND(h as *mut _));
+        if let Some(path) = win32::save_file_dialog(
+            owner,
+            "Save page as PDF",
+            &default_name,
+            "PDF Document (*.pdf)",
+            "pdf",
+        ) {
+            if let Some(ref wv) = self.webview {
+                wv.print_to_pdf(id, path);
+            }
+        }
+        cx.notify();
+    }
+
+    fn should_show_update_banner(&self) -> bool {
+        !self.is_embedded()
+            && !self.update_dismissed
+            && (self.update_available.is_some() || self.update_downloading)
+    }
+
+    pub(crate) fn trigger_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.is_embedded() || self.update_checking || self.update_downloading {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status = "Checking for updates...".to_string();
+        }
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let result = updater::check_for_update();
+            let _ = tx.send(UpdateMsg::Checked { manual, result });
+        });
+        cx.notify();
+    }
+
+    fn start_update_install(&mut self, cx: &mut Context<Self>) {
+        let Some(info) = self.update_available.clone() else {
+            return;
+        };
+        if self.update_downloading {
+            return;
+        }
+        self.update_downloading = true;
+        self.update_status = format!("Downloading v{}...", info.version);
+        let tx = self.update_tx.clone();
+        let url = info.download_url.clone();
+        std::thread::spawn(move || match updater::download_and_install_update(&url) {
+            Ok(_) => {
+                std::process::exit(0);
+            }
+            Err(err) => {
+                let _ = tx.send(UpdateMsg::InstallFailed(err));
+            }
+        });
+        cx.notify();
+    }
+
+    fn drain_update_events(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        while let Ok(msg) = self.update_rx.try_recv() {
+            changed = true;
+            match msg {
+                UpdateMsg::Checked { manual, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(Some(info)) => {
+                            self.update_status = format!("v{} available", info.version);
+                            self.update_available = Some(info);
+                            self.update_dismissed = false;
+                        }
+                        Ok(None) => {
+                            if manual {
+                                self.update_status =
+                                    format!("Up to date (v{})", updater::CURRENT_VERSION);
+                            }
+                        }
+                        Err(e) => {
+                            if manual {
+                                self.update_status = e;
+                            }
+                        }
+                    }
+                }
+                UpdateMsg::InstallFailed(err) => {
+                    self.update_downloading = false;
+                    self.update_status = err.clone();
+                    self.action_notice = Some((err, Instant::now()));
+                }
+            }
+        }
+        if let Some((_, at)) = &self.action_notice {
+            if at.elapsed() >= Duration::from_secs(4) {
+                self.action_notice = None;
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn render_find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let query = self.find_input.read(cx).value().to_string();
+        let count_text = if query.is_empty() {
+            String::new()
+        } else if self.find_match_count > 0 {
+            format!("{}/{}", self.find_active_match, self.find_match_count)
+        } else {
+            "0/0".to_string()
+        };
+
+        div()
+            .h(px(FIND_BAR_H))
+            .w_full()
+            .bg(p.toolbar_bg)
+            .border_b_1()
+            .border_color(p.border)
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(6.0))
+            .child(svg_icon(ICON_SEARCH, 13.0, p.muted_fg))
+            .child(div().w(px(210.0)).child(self.find_input.clone()))
+            .when(!count_text.is_empty(), |this| {
+                this.child(
+                    div()
+                        .min_w(px(36.0))
+                        .text_size(px(11.5))
+                        .text_color(p.muted_fg)
+                        .child(count_text),
+                )
+            })
+            .child(self.nav_btn("find_prev", ICON_CHEVRON_UP, true, cx, |this, _cx| {
+                if let (Some(id), Some(wv)) = (this.active_tab_id, &this.webview) {
+                    wv.find_previous(id);
+                }
+            }))
+            .child(self.nav_btn("find_next", ICON_CHEVRON_DOWN, true, cx, |this, _cx| {
+                if let (Some(id), Some(wv)) = (this.active_tab_id, &this.webview) {
+                    wv.find_next(id);
+                }
+            }))
+            .child(self.nav_btn("find_close", ICON_X, true, cx, |this, cx| {
+                this.close_find_bar(cx);
+            }))
+    }
+
+    fn render_update_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let downloading = self.update_downloading;
+        let label = if downloading {
+            self.update_status.clone()
+        } else if let Some(ref info) = self.update_available {
+            format!("RustNavigator v{} is available", info.version)
+        } else {
+            String::new()
+        };
+
+        div()
+            .h(px(UPDATE_BANNER_H))
+            .w_full()
+            .bg(p.tab_active_bg)
+            .border_b_1()
+            .border_color(p.border)
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(p.chrome_fg)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(!downloading, |d| {
+                        d.child(
+                            div()
+                                .id("btn_update_now")
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(p.accent)
+                                .text_size(px(11.5))
+                                .text_color(p.tab_selected_fg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _w, cx| {
+                                    this.start_update_install(cx);
+                                }))
+                                .child("Update"),
+                        )
+                        .child(
+                            div()
+                                .id("btn_update_later")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .text_size(px(11.5))
+                                .text_color(p.muted_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.title_hover))
+                                .on_click(cx.listener(|this, _, _w, cx| {
+                                    this.update_dismissed = true;
+                                    cx.notify();
+                                }))
+                                .child("Later"),
+                        )
+                    }),
+            )
+    }
+
+    fn render_action_notice(&self, msg: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .h(px(NOTICE_BAR_H))
+            .w_full()
+            .bg(p.tab_active_bg)
+            .border_b_1()
+            .border_color(p.border)
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.chrome_fg)
+                    .child(msg.to_string()),
+            )
+            .child(
+                div()
+                    .id("notice_dismiss")
+                    .cursor_pointer()
+                    .p(px(2.0))
+                    .rounded(px(4.0))
+                    .hover(move |s| s.bg(p.title_hover))
+                    .on_click(cx.listener(|this, _, _w, cx| {
+                        this.action_notice = None;
+                        cx.notify();
+                    }))
+                    .child(svg_icon(ICON_X, 12.0, p.muted_fg)),
+            )
+    }
+
+    fn render_addr_suggestions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let d = self.density();
+        let show_horiz_tabs =
+            self.settings.tabs_enabled && self.settings.tab_layout_enum() == TabLayout::Horizontal;
+        let show_vert_tabs =
+            self.settings.tabs_enabled && self.settings.tab_layout_enum() == TabLayout::Vertical;
+        let mut top = if self.is_embedded() { 0.0 } else { d.titlebar_h };
+        if show_horiz_tabs {
+            top += d.tabstrip_h + TAB_ACCENT_LINE_H;
+        }
+        top += d.toolbar_h;
+        let left = if show_vert_tabs {
+            (self.settings.tab_rail_width as f32) + SPLITTER_W + 130.0
+        } else {
+            130.0
+        };
+
+        let mut list_div = div()
+            .id("addr_suggestions_popup")
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .right(px(80.0))
+            .bg(p.panel_bg)
+            .border_1()
+            .border_color(p.border)
+            .rounded(px(8.0))
+            .py(px(4.0))
+            .flex()
+            .flex_col();
+
+        for (idx, item) in self.addr_suggestions.iter().enumerate() {
+            let selected = self.addr_suggestion_idx == Some(idx);
+            let url = item.url.clone();
+            let title = item.title.clone();
+            let is_bm = item.is_bookmark;
+            let fav_img = self
+                .bookmark_favicons
+                .get(&url.to_ascii_lowercase())
+                .cloned()
+                .or_else(|| {
+                    item.icon.as_ref().and_then(|b64| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(b64.trim())
+                            .ok()
+                            .and_then(decode_image_from_bytes)
+                    })
+                });
+
+            list_div = list_div.child(
+                div()
+                    .id(("addr_sugg", idx))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .when(selected, |s| s.bg(p.title_hover))
+                    .hover(move |s| s.bg(p.title_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _w, cx| {
+                            this.close_addr_suggestions();
+                            this.navigate_input_with_mode(&url, false, cx);
+                        }),
+                    )
+                    .child(if let Some(img) = fav_img {
+                        gpui::img(img).size(px(14.0)).flex_shrink_0().into_any_element()
+                    } else {
+                        svg_icon(
+                            if is_bm { ICON_STAR_FILLED } else { ICON_GLOBE },
+                            13.0,
+                            if is_bm { p.accent } else { p.muted_fg },
+                        )
+                        .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.chrome_fg)
+                            .truncate()
+                            .max_w(px(260.0))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.0))
+                            .text_color(p.muted_fg)
+                            .truncate()
+                            .child(item.url.clone()),
+                    ),
+            );
+        }
+        list_div
+    }
+
     fn sync_overlay_visibility(&self) {
         let hide = self.is_settings_active()
             || self.tabs_menu_open
             || self.hamburger_open
-            || self.addr_ctx_menu.is_some();
+            || self.addr_ctx_menu.is_some()
+            || self.addr_suggestions_open;
         if let Some(ref wv) = self.webview {
             wv.set_overlay_hidden(hide);
         }
@@ -1433,6 +2234,15 @@ impl BrowserView {
         }
         if show_bookmarks {
             top_logical += d.bookmarks_h;
+        }
+        if self.find_bar_open && !self.is_settings_active() {
+            top_logical += FIND_BAR_H;
+        }
+        if self.should_show_update_banner() {
+            top_logical += UPDATE_BANNER_H;
+        }
+        if self.action_notice.is_some() && !self.is_settings_active() {
+            top_logical += NOTICE_BAR_H;
         }
 
         let left = (left_logical * scale).round() as i32;
@@ -2028,6 +2838,9 @@ impl BrowserView {
         let is_loading = !settings_active && active.map(|t| t.is_loading).unwrap_or(false);
         let cur_url = active.map(|t| t.url.as_str()).unwrap_or("");
         let is_bm = !settings_active && BookmarksService::is_bookmarked(&self.bookmarks, cur_url);
+        let cur_zoom = active.map(|t| t.zoom).unwrap_or(1.0);
+        let show_zoom_badge = !settings_active && (cur_zoom - 1.0).abs() > 0.005;
+        let zoom_label = format!("{}%", (cur_zoom * 100.0).round() as i32);
 
         let d = self.density();
         div()
@@ -2078,9 +2891,33 @@ impl BrowserView {
                     .items_center()
                     .child(self.address_input.clone()),
             )
+            .when(show_zoom_badge, |this| {
+                this.child(
+                    div()
+                        .id("nav_zoom_badge")
+                        .px(px(6.0))
+                        .h(px(d.toolbar_btn - 4.0))
+                        .rounded(px(4.0))
+                        .bg(p.tab_active_bg)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .text_color(p.chrome_fg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.title_hover))
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.reset_zoom(cx);
+                        }))
+                        .child(zoom_label),
+                )
+            })
             .child(
                 self.nav_btn("nav_go", ICON_CORNER_DOWN_LEFT, true, cx, |this, cx| {
                     let raw = this.address_input.read(cx).value().to_string();
+                    this.close_addr_suggestions();
                     this.navigate_from_bar(&raw, cx);
                 }),
             )
@@ -2366,6 +3203,23 @@ impl BrowserView {
                 this.sync_overlay_visibility();
                 this.toggle_bookmark_current(cx);
             }))
+            .child(self.menu_row("hm_find", "Find in page (Ctrl+F)", cx, |this, cx| {
+                this.hamburger_open = false;
+                this.sync_overlay_visibility();
+                this.open_find_bar(cx);
+            }))
+            .child(self.menu_row("hm_screenshot", "Save screenshot", cx, |this, cx| {
+                this.save_screenshot_current(cx);
+            }))
+            .child(self.menu_row("hm_pdf", "Save page as PDF", cx, |this, cx| {
+                this.save_pdf_current(cx);
+            }))
+            .child(self.menu_row("hm_devtools", "Developer tools (F12)", cx, |this, cx| {
+                this.hamburger_open = false;
+                this.sync_overlay_visibility();
+                this.open_devtools_current();
+                cx.notify();
+            }))
             .child(self.menu_row("hm_settings", "Settings", cx, |this, cx| {
                 this.open_settings_tab(cx);
             }))
@@ -2540,6 +3394,11 @@ impl Render for BrowserView {
                 self.hamburger_address_input
                     .update(cx, |ti, cx| ti.focus_and_select_all(window, cx));
             }
+        } else if self.pending_focus_find_bar {
+            self.pending_focus_find_bar = false;
+            win32::focus_window_hwnd(window);
+            self.find_input
+                .update(cx, |ti, cx| ti.focus_and_select_all(window, cx));
         } else if self.pending_focus_window {
             self.pending_focus_window = false;
             win32::focus_window_hwnd(window);
@@ -2553,7 +3412,10 @@ impl Render for BrowserView {
             self.settings.tabs_enabled && self.settings.tab_layout_enum() == TabLayout::Vertical;
         let show_bookmarks =
             self.settings.show_bookmarks_bar && !settings_active && !self.bookmarks.is_empty();
-        let has_overlay = self.tabs_menu_open || self.hamburger_open || self.addr_ctx_menu.is_some();
+        let has_overlay = self.tabs_menu_open
+            || self.hamburger_open
+            || self.addr_ctx_menu.is_some()
+            || self.addr_suggestions_open;
 
         div()
             .id("browser_root")
@@ -2590,6 +3452,21 @@ impl Render for BrowserView {
                 if let Some(id) = this.active_tab_id {
                     this.close_tab(id, cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &OpenFindBar, _w, cx| {
+                this.open_find_bar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _w, cx| {
+                this.step_zoom_in(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _w, cx| {
+                this.step_zoom_out(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _w, cx| {
+                this.reset_zoom(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenDevTools, _w, _cx| {
+                this.open_devtools_current();
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
                 if this.dragging_splitter {
@@ -2642,6 +3519,20 @@ impl Render for BrowserView {
                             .when(show_bookmarks, |this| {
                                 this.child(self.render_bookmarks_bar(cx))
                             })
+                            .when(self.find_bar_open && !settings_active, |this| {
+                                this.child(self.render_find_bar(cx))
+                            })
+                            .when(self.should_show_update_banner(), |this| {
+                                this.child(self.render_update_banner(cx))
+                            })
+                            .when_some(
+                                if !settings_active {
+                                    self.action_notice.as_ref().map(|(m, _)| m.clone())
+                                } else {
+                                    None
+                                },
+                                |this, msg| this.child(self.render_action_notice(&msg, cx)),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -2666,6 +3557,7 @@ impl Render for BrowserView {
                                 this.tabs_menu_open = false;
                                 this.hamburger_open = false;
                                 this.addr_ctx_menu = None;
+                                this.addr_suggestions_open = false;
                                 this.sync_overlay_visibility();
                                 cx.notify();
                             }),
@@ -2681,5 +3573,14 @@ impl Render for BrowserView {
             .when_some(self.addr_ctx_menu, |this, (x, y)| {
                 this.child(self.render_addr_context_menu(x, y, cx))
             })
+            .when(self.addr_suggestions_open, |this| {
+                this.child(self.render_addr_suggestions(cx))
+            })
+    }
+}
+
+impl Drop for BrowserView {
+    fn drop(&mut self) {
+        self.save_session();
     }
 }

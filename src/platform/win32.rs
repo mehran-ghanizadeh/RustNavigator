@@ -234,3 +234,59 @@ pub fn resize_hwnd(hwnd: HWND, width: i32, height: i32) {
         let _ = MoveWindow(hwnd, 0, 0, w, h, true);
     }
 }
+
+/// Shows a native Windows Save File dialog and returns the selected path, or None if cancelled.
+pub fn save_file_dialog(
+    owner: Option<HWND>,
+    title: &str,
+    default_name: &str,
+    filter_label: &str,
+    filter_ext: &str,
+) -> Option<std::path::PathBuf> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let mut file_buf = vec![0u16; 1024];
+    let default_w: Vec<u16> = default_name.encode_utf16().collect();
+    let copy_len = default_w.len().min(file_buf.len() - 1);
+    file_buf[..copy_len].copy_from_slice(&default_w[..copy_len]);
+
+    let filter_str = format!("{filter_label}\0*.{filter_ext}\0All Files (*.*)\0*.*\0\0");
+    let filter_w: Vec<u16> = filter_str.encode_utf16().collect();
+    let title_w: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+    let def_ext_w: Vec<u16> = format!("{filter_ext}\0").encode_utf16().collect();
+    let init_dir_w: Option<Vec<u16>> = dirs::download_dir().map(|d| {
+        let mut s: Vec<u16> = d.as_os_str().to_string_lossy().encode_utf16().collect();
+        s.push(0);
+        s
+    });
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner.unwrap_or_default(),
+        lpstrFilter: PCWSTR(filter_w.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrInitialDir: init_dir_w
+            .as_ref()
+            .map(|v| PCWSTR(v.as_ptr()))
+            .unwrap_or(PCWSTR::null()),
+        lpstrTitle: PCWSTR(title_w.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        lpstrDefExt: PCWSTR(def_ext_w.as_ptr()),
+        ..Default::default()
+    };
+
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok.as_bool() {
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let path_str = String::from_utf16_lossy(&file_buf[..end]);
+        if !path_str.is_empty() {
+            return Some(std::path::PathBuf::from(path_str));
+        }
+    }
+    None
+}

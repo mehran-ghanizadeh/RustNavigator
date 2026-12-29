@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-29
+
+### Added
+
+- **Find in page** (`Ctrl+F`): compact find bar below the toolbar with live match counter (`n/m`), previous/next navigation (`Enter` and `Shift+Enter`), and `Esc` to close, powered by WebView2's native `ICoreWebView2Find` API with a JavaScript `window.find` fallback.
+- **Per-site zoom** (`Ctrl+=` / `Ctrl++`, `Ctrl+-`, `Ctrl+0`, plus native `Ctrl+mouse wheel`): remembers zoom factor per host in `zoom.json`, reapplies it automatically on navigation, and shows a clickable zoom percentage badge in the address bar whenever zoom is not 100%.
+- **Session restore**: automatically saves open tabs (URL, title, active tab, pinned state) on change and on exit into separate `session.json` files for standalone and embedded modes, with a Settings -> General option (**On startup**: *Restore previous session* or *Open home page*, defaulting to restore).
+- **Address bar suggestions**: ranked autocomplete dropdown (up to 8 entries) combining bookmarks and browsing history with cached favicons, prioritizing prefix host matches, visit count and recency, with `Up`/`Down`, `Enter`, `Esc` and mouse selection while preserving HTTPS-first navigation and `Ctrl+Enter` expansion.
+- **Screenshot, PDF export, and Developer Tools**: new hamburger-menu actions for **Save screenshot** (full-page PNG via DevTools Protocol `Page.captureScreenshot` with `CapturePreview` fallback), **Save page as PDF** (via `PrintToPdf`), and **Developer tools** (`F12` and `Ctrl+Shift+I`), saving through a native Windows Save File dialog with a confirmation banner.
+- **Automatic updates from GitHub Releases** (standalone only, hidden in VSIX embedded mode): daily background check against `releases/latest`, an unobtrusive update banner with **Update** and **Later**, in-place self-update (`.old` swap and automatic restart + cleanup on next start), and Settings -> General controls for **Check for updates automatically** and **Check for updates**.
+
+### Changed
+
+- Bumped package and VSIX manifest versions to `1.1.0`.
+
 ## [1.0.0] - 2026-12-28
 
 ### Added
@@ -37,5 +52,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Clicking the address bar or another text input returns keyboard focus from the web page.
 - The title bar icon is rendered sharply, and horizontal and vertical tab titles no longer clip Persian characters and dots.
 
-[Unreleased]: https://github.com/mehran-ghanizadeh/RustNavigator/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/mehran-ghanizadeh/RustNavigator/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/mehran-ghanizadeh/RustNavigator/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/mehran-ghanizadeh/RustNavigator/releases/tag/v1.0.0

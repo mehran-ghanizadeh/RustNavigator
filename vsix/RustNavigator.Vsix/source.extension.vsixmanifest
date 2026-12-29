@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Id="RustNavigator.Vsix.aab9c52d-cf4b-4b02-8a7f-2a45f3a9a181" Version="0.1.0" Language="en-US" Publisher="m.ghanizadeh" />
+    <Identity Id="RustNavigator.Vsix.aab9c52d-cf4b-4b02-8a7f-2a45f3a9a181" Version="1.1.0" Language="en-US" Publisher="m.ghanizadeh" />
     <DisplayName>RustNavigator</DisplayName>
     <Description xml:space="preserve">RustNavigator (Rust + GPUI + WebView2 web browser with live Visual Studio theme sync) as a dockable Visual Studio tool window.</Description>
     <Icon>Resources\rustnavigator-128.png</Icon>

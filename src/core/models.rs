@@ -37,6 +37,14 @@ pub enum UiDensity {
     Comfort,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartupBehavior {
+    #[default]
+    Restore,
+    Home,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TabLayout {
     Horizontal,
@@ -195,6 +203,12 @@ pub struct AppSettings {
     pub proxy: ProxySettings,
     #[serde(default)]
     pub web_font: WebFontSettings,
+    #[serde(default)]
+    pub startup_behavior: StartupBehavior,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub last_update_check_utc: Option<DateTime<Utc>>,
 }
 
 impl Default for AppSettings {
@@ -221,6 +235,9 @@ impl Default for AppSettings {
             window_maximized: false,
             proxy: ProxySettings::default(),
             web_font: WebFontSettings::default(),
+            startup_behavior: StartupBehavior::Restore,
+            auto_check_updates: true,
+            last_update_check_utc: None,
         }
     }
 }
@@ -394,6 +411,26 @@ fn default_download_state() -> DownloadState {
     DownloadState::InProgress
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct SavedTab {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct SessionData {
+    #[serde(default)]
+    pub tabs: Vec<SavedTab>,
+    #[serde(default)]
+    pub active_index: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +464,43 @@ mod tests {
         assert!(json.contains(r#""UiDensity":"comfort""#));
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.ui_density, UiDensity::Comfort);
+    }
+
+    #[test]
+    fn startup_behavior_and_update_settings_default_and_roundtrip() {
+        let from_legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_legacy.startup_behavior, StartupBehavior::Restore);
+        assert!(from_legacy.auto_check_updates);
+        assert!(from_legacy.last_update_check_utc.is_none());
+
+        let mut s = AppSettings::default();
+        s.startup_behavior = StartupBehavior::Home;
+        s.auto_check_updates = false;
+        let json = serde_json::to_string(&s).unwrap();
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.startup_behavior, StartupBehavior::Home);
+        assert!(!back.auto_check_updates);
+    }
+
+    #[test]
+    fn session_data_roundtrips() {
+        let session = SessionData {
+            tabs: vec![
+                SavedTab {
+                    url: "https://example.com/".to_string(),
+                    title: "Example".to_string(),
+                    pinned: true,
+                },
+                SavedTab {
+                    url: "https://rust-lang.org/".to_string(),
+                    title: "Rust".to_string(),
+                    pinned: false,
+                },
+            ],
+            active_index: 1,
+        };
+        let json = serde_json::to_string(&session).unwrap();
+        let back: SessionData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, session);
     }
 }

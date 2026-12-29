@@ -1,4 +1,5 @@
-use crate::core::models::{AppSettings, BookmarkEntry, DownloadRecord, HistoryEntry};
+use crate::core::models::{AppSettings, BookmarkEntry, DownloadRecord, HistoryEntry, SessionData};
+use std::collections::HashMap;
 use crate::core::storage::{JsonFile, StoragePaths};
 use base64::Engine;
 use chrono::Utc;
@@ -166,6 +167,102 @@ impl DownloadsService {
     }
 }
 
+pub struct SessionService {
+    path: std::path::PathBuf,
+}
+
+impl SessionService {
+    pub fn new(paths: &StoragePaths) -> Self {
+        Self {
+            path: paths.session_file.clone(),
+        }
+    }
+
+    pub fn load(&self) -> SessionData {
+        JsonFile::read(&self.path, SessionData::default)
+    }
+
+    pub fn save(&self, session: &SessionData) {
+        let _ = JsonFile::write(&self.path, session);
+    }
+}
+
+pub const ZOOM_STEPS: &[f64] = &[
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
+];
+
+pub fn clamp_zoom(zoom: f64) -> f64 {
+    zoom.clamp(0.25, 3.0)
+}
+
+pub fn zoom_in(current: f64) -> f64 {
+    ZOOM_STEPS
+        .iter()
+        .copied()
+        .find(|&s| s > current + 0.005)
+        .unwrap_or(3.0)
+}
+
+pub fn zoom_out(current: f64) -> f64 {
+    ZOOM_STEPS
+        .iter()
+        .rev()
+        .copied()
+        .find(|&s| s < current - 0.005)
+        .unwrap_or(0.25)
+}
+
+pub struct ZoomService {
+    path: std::path::PathBuf,
+}
+
+impl ZoomService {
+    pub fn new(paths: &StoragePaths) -> Self {
+        Self {
+            path: paths.zoom_file.clone(),
+        }
+    }
+
+    pub fn load(&self) -> HashMap<String, f64> {
+        JsonFile::read(&self.path, HashMap::new)
+    }
+
+    pub fn save(&self, map: &HashMap<String, f64>) {
+        let _ = JsonFile::write(&self.path, map);
+    }
+
+    pub fn zoom_for_host(map: &HashMap<String, f64>, host: &str, default_zoom: f64) -> f64 {
+        let key = host.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return clamp_zoom(default_zoom);
+        }
+        map.get(&key)
+            .copied()
+            .map(clamp_zoom)
+            .unwrap_or_else(|| clamp_zoom(default_zoom))
+    }
+
+    pub fn set_host_zoom(
+        &self,
+        map: &mut HashMap<String, f64>,
+        host: &str,
+        zoom: f64,
+        default_zoom: f64,
+    ) {
+        let key = host.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let clamped = clamp_zoom(zoom);
+        if (clamped - default_zoom).abs() < 0.005 {
+            map.remove(&key);
+        } else {
+            map.insert(key, clamped);
+        }
+        self.save(map);
+    }
+}
+
 /// Bundled Persian web fonts embedded directly in the executable for single-file portability.
 pub const EMBEDDED_WEB_FONTS: &[(&str, &[u8])] = &[
     (
@@ -221,6 +318,30 @@ mod tests {
             let seeded = std::fs::read(tmp.join(name)).expect("seeded font should exist");
             assert_eq!(seeded.len(), bytes.len());
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zoom_steps_and_per_host_persistence() {
+        assert!((zoom_in(1.0) - 1.1).abs() < 1e-6);
+        assert!((zoom_in(1.1) - 1.25).abs() < 1e-6);
+        assert!((zoom_out(1.0) - 0.9).abs() < 1e-6);
+        assert!((zoom_out(0.25) - 0.25).abs() < 1e-6);
+        assert!((zoom_in(3.0) - 3.0).abs() < 1e-6);
+
+        let tmp = std::env::temp_dir().join(format!("rn_zoom_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = StoragePaths::from_dirs(tmp.clone(), tmp.join("settings.json"));
+        let svc = ZoomService::new(&paths);
+        let mut map = svc.load();
+        assert!((ZoomService::zoom_for_host(&map, "example.com", 1.0) - 1.0).abs() < 1e-6);
+
+        svc.set_host_zoom(&mut map, "Example.COM", 1.25, 1.0);
+        let reloaded = svc.load();
+        assert!((ZoomService::zoom_for_host(&reloaded, "example.com", 1.0) - 1.25).abs() < 1e-6);
+
+        svc.set_host_zoom(&mut map, "example.com", 1.0, 1.0);
+        assert!(svc.load().is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

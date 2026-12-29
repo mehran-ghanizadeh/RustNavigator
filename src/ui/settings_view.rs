@@ -1,5 +1,5 @@
 use crate::core::models::{
-    DownloadState, IpProxyType, ProxyMode, TabLayout, ThemeMode, UiDensity,
+    DownloadState, IpProxyType, ProxyMode, StartupBehavior, TabLayout, ThemeMode, UiDensity,
 };
 use crate::core::web_fonts::{normalize_host, BUNDLED_FONTS};
 use crate::platform::theme::{ThemePalette, ACCENT_SWATCHES};
@@ -262,6 +262,12 @@ pub fn render_settings_page(
 
 fn render_general(view: &BrowserView, cx: &mut Context<BrowserView>) -> impl IntoElement {
     let p = view.palette;
+    let startup = view.settings.startup_behavior;
+    let is_embedded = view.is_embedded();
+    let update_status = view.update_status.clone();
+    let checking = view.update_checking;
+    let downloading = view.update_downloading;
+
     div()
         .flex()
         .flex_col()
@@ -271,6 +277,50 @@ fn render_general(view: &BrowserView, cx: &mut Context<BrowserView>) -> impl Int
                 .text_size(px(16.0))
                 .text_color(p.chrome_fg)
                 .child("General"),
+        )
+        .child(
+            card(p)
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(p.chrome_fg)
+                        .child("On startup"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.muted_fg)
+                        .child("Choose whether to restore tabs from your previous session or open the home page"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(pill_button(
+                            "startup_restore",
+                            "Restore previous session",
+                            startup == StartupBehavior::Restore,
+                            p,
+                            |this, cx| {
+                                this.settings.startup_behavior = StartupBehavior::Restore;
+                                this.save_and_apply_settings(cx);
+                            },
+                            cx,
+                        ))
+                        .child(pill_button(
+                            "startup_home",
+                            "Open home page",
+                            startup == StartupBehavior::Home,
+                            p,
+                            |this, cx| {
+                                this.settings.startup_behavior = StartupBehavior::Home;
+                                this.save_and_apply_settings(cx);
+                            },
+                            cx,
+                        )),
+                ),
         )
         .child(card(p).child(checkbox_row(
             "chk_mobile_view",
@@ -284,6 +334,63 @@ fn render_general(view: &BrowserView, cx: &mut Context<BrowserView>) -> impl Int
             },
             cx,
         )))
+        .when(!is_embedded, |this| {
+            this.child(
+                card(p)
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(p.chrome_fg)
+                            .child(format!(
+                                "Updates (v{})",
+                                crate::core::updater::CURRENT_VERSION
+                            )),
+                    )
+                    .child(checkbox_row(
+                        "chk_auto_updates",
+                        "Check for updates automatically",
+                        "Check GitHub Releases once a day on startup",
+                        view.settings.auto_check_updates,
+                        p,
+                        |this, cx| {
+                            this.settings.auto_check_updates = !this.settings.auto_check_updates;
+                            this.save_and_apply_settings(cx);
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .pt(px(4.0))
+                            .child(pill_button(
+                                "btn_check_updates",
+                                if checking {
+                                    "Checking..."
+                                } else if downloading {
+                                    "Updating..."
+                                } else {
+                                    "Check for updates"
+                                },
+                                false,
+                                p,
+                                |this, cx| {
+                                    this.trigger_update_check(true, cx);
+                                },
+                                cx,
+                            ))
+                            .when(!update_status.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.muted_fg)
+                                        .child(update_status),
+                                )
+                            }),
+                    ),
+            )
+        })
 }
 
 fn render_appearance(view: &BrowserView, cx: &mut Context<BrowserView>) -> impl IntoElement {

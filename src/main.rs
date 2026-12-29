@@ -8,8 +8,10 @@ mod webview;
 use crate::core::services::SettingsService;
 use crate::core::storage::StoragePaths;
 use crate::platform::ipc::EmbedConfig;
+use crate::core::updater;
 use crate::ui::browser_view::{
-    BrowserView, CloseTab, FocusAddressBar, NewTab, ReloadPage, ReopenClosedTab,
+    BrowserView, CloseTab, FocusAddressBar, NewTab, OpenDevTools, OpenFindBar, ReloadPage,
+    ReopenClosedTab, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::ui::icons::BrowserAssets;
 use gpui::{
@@ -67,6 +69,9 @@ fn main() {
     let embed = EmbedConfig::from_env();
     let is_embedded = embed.is_embedded();
     install_panic_logger(is_embedded);
+    if !is_embedded {
+        updater::cleanup_old_executable();
+    }
 
     let paths = if is_embedded {
         StoragePaths::embedded_paths()
@@ -94,6 +99,13 @@ fn main() {
                 KeyBinding::new("ctrl-shift-t", ReopenClosedTab, Some("Browser")),
                 KeyBinding::new("ctrl-t", NewTab, Some("Browser")),
                 KeyBinding::new("ctrl-w", CloseTab, Some("Browser")),
+                KeyBinding::new("ctrl-f", OpenFindBar, Some("Browser")),
+                KeyBinding::new("ctrl-=", ZoomIn, Some("Browser")),
+                KeyBinding::new("ctrl-+", ZoomIn, Some("Browser")),
+                KeyBinding::new("ctrl--", ZoomOut, Some("Browser")),
+                KeyBinding::new("ctrl-0", ZoomReset, Some("Browser")),
+                KeyBinding::new("f12", OpenDevTools, Some("Browser")),
+                KeyBinding::new("ctrl-shift-i", OpenDevTools, Some("Browser")),
             ]);
 
             let win_bounds = if is_embedded {

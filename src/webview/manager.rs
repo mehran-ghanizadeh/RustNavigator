@@ -13,10 +13,12 @@ use std::sync::Arc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Deferral, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
-    ICoreWebView2Environment2, ICoreWebView2Environment9, ICoreWebView2Settings2,
-    ICoreWebView2WebResourceRequestedEventArgs, ICoreWebView2_10, ICoreWebView2_11,
-    ICoreWebView2_15, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4,
-    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+    ICoreWebView2Environment15, ICoreWebView2Environment2, ICoreWebView2Environment9,
+    ICoreWebView2Find, ICoreWebView2Settings2, ICoreWebView2WebResourceRequestedEventArgs,
+    ICoreWebView2_10, ICoreWebView2_11, ICoreWebView2_15, ICoreWebView2_2, ICoreWebView2_28,
+    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7,
+    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
     COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
@@ -28,14 +30,18 @@ use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler,
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     BasicAuthenticationRequestedEventHandler, BytesReceivedChangedEventHandler,
-    CallDevToolsProtocolMethodCompletedHandler, ContextMenuRequestedEventHandler,
+    CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler,
+    ContextMenuRequestedEventHandler,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CustomItemSelectedEventHandler,
     DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    FaviconChangedEventHandler, GetCookiesCompletedHandler, GetFaviconCompletedHandler, NavigationCompletedEventHandler,
+    FaviconChangedEventHandler, FindActiveMatchIndexChangedEventHandler,
+    FindMatchCountChangedEventHandler, FindStartCompletedHandler, GetCookiesCompletedHandler,
+    GetFaviconCompletedHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
-    WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
+    PrintToPdfCompletedHandler, WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
+    ZoomFactorChangedEventHandler,
 };
 use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -105,6 +111,16 @@ pub enum WebViewEvent {
         url: String,
     },
     Shortcut(WebViewShortcut),
+    FindResult {
+        tab_id: u64,
+        active_match: i32,
+        match_count: i32,
+    },
+    ZoomFactorChanged {
+        tab_id: u64,
+        zoom: f64,
+    },
+    ActionNotice(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +130,11 @@ pub enum WebViewShortcut {
     NewTab,
     CloseTab,
     ReopenClosedTab,
+    FindInPage,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    DevTools,
 }
 
 #[derive(Clone)]
@@ -126,10 +147,12 @@ struct ProxyAuthState {
 struct TabWebView {
     controller: ICoreWebView2Controller,
     core: ICoreWebView2,
+    find: Option<ICoreWebView2Find>,
     default_ua: Option<String>,
     pending_url: String,
     mobile_view: bool,
     zoom: f64,
+    last_find_term: String,
 }
 
 struct PendingTab {
@@ -367,6 +390,12 @@ impl WebViewManager {
                                 (true, false, 0x54) => Some(WebViewShortcut::NewTab), // Ctrl+T
                                 (true, true, 0x54) => Some(WebViewShortcut::ReopenClosedTab), // Ctrl+Shift+T
                                 (true, false, 0x57) => Some(WebViewShortcut::CloseTab), // Ctrl+W
+                                (true, false, 0x46) => Some(WebViewShortcut::FindInPage), // Ctrl+F
+                                (true, _, 0xBB | 0x6B) => Some(WebViewShortcut::ZoomIn), // Ctrl+= / Ctrl++
+                                (true, _, 0xBD | 0x6D) => Some(WebViewShortcut::ZoomOut), // Ctrl+-
+                                (true, false, 0x30 | 0x60) => Some(WebViewShortcut::ZoomReset), // Ctrl+0
+                                (false, false, 0x7B) => Some(WebViewShortcut::DevTools), // F12
+                                (true, true, 0x49) => Some(WebViewShortcut::DevTools), // Ctrl+Shift+I
                                 _ => None,
                             };
                             if let Some(sc) = shortcut {
@@ -457,15 +486,89 @@ impl WebViewManager {
                 let _ = ptr_enabled;
                 let _ = web_font_settings;
 
+                // Observe zoom factor changes (e.g. Ctrl+mouse wheel)
+                {
+                    let tx_zoom = tx.clone();
+                    let tabs_zoom = tabs.clone();
+                    let mut token = 0i64;
+                    let zoom_handler = ZoomFactorChangedEventHandler::create(Box::new(
+                        move |sender, _args| {
+                            if let Some(ctrl) = sender {
+                                let mut z = 1.0f64;
+                                if unsafe { ctrl.ZoomFactor(&mut z) }.is_ok() {
+                                    if let Some(tv) = tabs_zoom.lock().get_mut(&tab_id) {
+                                        tv.zoom = z;
+                                    }
+                                    let _ = tx_zoom.send(WebViewEvent::ZoomFactorChanged {
+                                        tab_id,
+                                        zoom: z,
+                                    });
+                                }
+                            }
+                            Ok(())
+                        },
+                    ));
+                    let _ = unsafe { controller.add_ZoomFactorChanged(&zoom_handler, &mut token) };
+                }
+
+                // Wire native ICoreWebView2Find when supported by the WebView2 Runtime
+                let find: Option<ICoreWebView2Find> = core
+                    .cast::<ICoreWebView2_28>()
+                    .ok()
+                    .and_then(|c28| unsafe { c28.Find() }.ok());
+                if let Some(ref f) = find {
+                    let tx_mc = tx.clone();
+                    let mut tok1 = 0i64;
+                    let mc_handler = FindMatchCountChangedEventHandler::create(Box::new(
+                        move |sender, _args| {
+                            if let Some(find_obj) = sender {
+                                let mut count = 0i32;
+                                let mut active = 0i32;
+                                let _ = unsafe { find_obj.MatchCount(&mut count) };
+                                let _ = unsafe { find_obj.ActiveMatchIndex(&mut active) };
+                                let _ = tx_mc.send(WebViewEvent::FindResult {
+                                    tab_id,
+                                    active_match: active,
+                                    match_count: count,
+                                });
+                            }
+                            Ok(())
+                        },
+                    ));
+                    let _ = unsafe { f.add_MatchCountChanged(&mc_handler, &mut tok1) };
+
+                    let tx_ai = tx.clone();
+                    let mut tok2 = 0i64;
+                    let ai_handler = FindActiveMatchIndexChangedEventHandler::create(Box::new(
+                        move |sender, _args| {
+                            if let Some(find_obj) = sender {
+                                let mut count = 0i32;
+                                let mut active = 0i32;
+                                let _ = unsafe { find_obj.MatchCount(&mut count) };
+                                let _ = unsafe { find_obj.ActiveMatchIndex(&mut active) };
+                                let _ = tx_ai.send(WebViewEvent::FindResult {
+                                    tab_id,
+                                    active_match: active,
+                                    match_count: count,
+                                });
+                            }
+                            Ok(())
+                        },
+                    ));
+                    let _ = unsafe { f.add_ActiveMatchIndexChanged(&ai_handler, &mut tok2) };
+                }
+
                 tabs.lock().insert(
                     tab_id,
                     TabWebView {
                         controller,
                         core,
+                        find,
                         default_ua,
                         pending_url: nav_url,
                         mobile_view,
                         zoom,
+                        last_find_term: String::new(),
                     },
                 );
                 let _ = tx.send(WebViewEvent::TabReady { tab_id });
@@ -1415,6 +1518,303 @@ impl WebViewManager {
             let _ = unsafe { tv.core.Stop() };
         }
     }
+
+    pub fn set_tab_zoom(&self, tab_id: u64, zoom: f64) {
+        let clamped = zoom.clamp(0.25, 3.0);
+        if let Some(tv) = self.tabs.lock().get_mut(&tab_id) {
+            tv.zoom = clamped;
+            let _ = unsafe { tv.controller.SetZoomFactor(clamped) };
+        }
+    }
+
+    pub fn open_devtools(&self, tab_id: u64) {
+        if let Some(tv) = self.tabs.lock().get(&tab_id) {
+            let _ = unsafe { tv.core.OpenDevToolsWindow() };
+        }
+    }
+
+    pub fn find_start(&self, tab_id: u64, term: &str) {
+        let trimmed = term.to_string();
+        let (core, find_opt) = {
+            let mut guard = self.tabs.lock();
+            let Some(tv) = guard.get_mut(&tab_id) else {
+                return;
+            };
+            tv.last_find_term = trimmed.clone();
+            (tv.core.clone(), tv.find.clone())
+        };
+
+        if trimmed.is_empty() {
+            self.find_stop(tab_id);
+            return;
+        }
+
+        if let Some(find) = find_opt {
+            let env_opt = self.env.lock().clone();
+            if let Some(env) = env_opt {
+                if let Ok(env15) = env.cast::<ICoreWebView2Environment15>() {
+                    if let Ok(opts) = unsafe { env15.CreateFindOptions() } {
+                        let term_w = HSTRING::from(trimmed.as_str());
+                        let _ = unsafe { opts.SetFindTerm(PCWSTR(term_w.as_ptr())) };
+                        let _ = unsafe { opts.SetShouldHighlightAllMatches(true) };
+                        let _ = unsafe { opts.SetIsCaseSensitive(false) };
+                        let find_cb = find.clone();
+                        let tx_cb = self.tx.clone();
+                        let handler = FindStartCompletedHandler::create(Box::new(move |hr| {
+                            if hr.is_ok() {
+                                let mut count = 0i32;
+                                let mut active = 0i32;
+                                let _ = unsafe { find_cb.MatchCount(&mut count) };
+                                let _ = unsafe { find_cb.ActiveMatchIndex(&mut active) };
+                                let _ = tx_cb.send(WebViewEvent::FindResult {
+                                    tab_id,
+                                    active_match: active,
+                                    match_count: count,
+                                });
+                            }
+                            Ok(())
+                        }));
+                        if unsafe { find.Start(&opts, &handler) }.is_ok() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // JS fallback if native ICoreWebView2Find is unavailable
+        let escaped = serde_json::to_string(&trimmed).unwrap_or_else(|_| String::from("\"\""));
+        let js = format!("window.find({escaped}, false, false, true, false, false, false);");
+        Self::exec_js(&core, &js);
+    }
+
+    pub fn find_next(&self, tab_id: u64) {
+        let (core, find_opt, term) = {
+            let guard = self.tabs.lock();
+            let Some(tv) = guard.get(&tab_id) else {
+                return;
+            };
+            (tv.core.clone(), tv.find.clone(), tv.last_find_term.clone())
+        };
+        if let Some(find) = find_opt {
+            if unsafe { find.FindNext() }.is_ok() {
+                return;
+            }
+        }
+        if !term.is_empty() {
+            let escaped = serde_json::to_string(&term).unwrap_or_else(|_| String::from("\"\""));
+            let js = format!("window.find({escaped}, false, false, true, false, false, false);");
+            Self::exec_js(&core, &js);
+        }
+    }
+
+    pub fn find_previous(&self, tab_id: u64) {
+        let (core, find_opt, term) = {
+            let guard = self.tabs.lock();
+            let Some(tv) = guard.get(&tab_id) else {
+                return;
+            };
+            (tv.core.clone(), tv.find.clone(), tv.last_find_term.clone())
+        };
+        if let Some(find) = find_opt {
+            if unsafe { find.FindPrevious() }.is_ok() {
+                return;
+            }
+        }
+        if !term.is_empty() {
+            let escaped = serde_json::to_string(&term).unwrap_or_else(|_| String::from("\"\""));
+            let js = format!("window.find({escaped}, false, true, true, false, false, false);");
+            Self::exec_js(&core, &js);
+        }
+    }
+
+    pub fn find_stop(&self, tab_id: u64) {
+        let (core, find_opt) = {
+            let mut guard = self.tabs.lock();
+            let Some(tv) = guard.get_mut(&tab_id) else {
+                return;
+            };
+            tv.last_find_term.clear();
+            (tv.core.clone(), tv.find.clone())
+        };
+        if let Some(find) = find_opt {
+            let _ = unsafe { find.Stop() };
+        } else {
+            Self::exec_js(&core, "try { window.getSelection().removeAllRanges(); } catch(e) {}");
+        }
+        let _ = self.tx.send(WebViewEvent::FindResult {
+            tab_id,
+            active_match: 0,
+            match_count: 0,
+        });
+    }
+
+    /// Captures a full-page PNG screenshot via CDP Page.captureScreenshot (captureBeyondViewport),
+    /// falling back to CapturePreview (visible viewport) if CDP fails.
+    pub fn capture_screenshot(&self, tab_id: u64, path: std::path::PathBuf) {
+        let core = {
+            let guard = self.tabs.lock();
+            let Some(tv) = guard.get(&tab_id) else {
+                return;
+            };
+            tv.core.clone()
+        };
+
+        let tx_cdp = self.tx.clone();
+        let path_cdp = path.clone();
+        let core_fb = core.clone();
+        let method = HSTRING::from("Page.captureScreenshot");
+        let params = HSTRING::from(r#"{"format":"png","captureBeyondViewport":true}"#);
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+            move |hr, json_str| {
+                if hr.is_ok() {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                        if let Some(b64) = val.get("data").and_then(|d| d.as_str()) {
+                            use base64::Engine;
+                            if let Ok(bytes) =
+                                base64::engine::general_purpose::STANDARD.decode(b64)
+                            {
+                                match std::fs::write(&path_cdp, &bytes) {
+                                    Ok(()) => {
+                                        let name = path_cdp
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| path_cdp.display().to_string());
+                                        let _ = tx_cdp.send(WebViewEvent::ActionNotice(format!(
+                                            "Screenshot saved: {name}"
+                                        )));
+                                        return Ok(());
+                                    }
+                                    Err(e) => {
+                                        let _ = tx_cdp.send(WebViewEvent::ActionNotice(format!(
+                                            "Screenshot save failed: {e}"
+                                        )));
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Fallback to CapturePreview (visible area)
+                Self::capture_preview_fallback(&core_fb, path_cdp.clone(), tx_cdp.clone());
+                Ok(())
+            },
+        ));
+        if unsafe {
+            core.CallDevToolsProtocolMethod(
+                PCWSTR(method.as_ptr()),
+                PCWSTR(params.as_ptr()),
+                &handler,
+            )
+        }
+        .is_err()
+        {
+            Self::capture_preview_fallback(&core, path, self.tx.clone());
+        }
+    }
+
+    fn capture_preview_fallback(
+        core: &ICoreWebView2,
+        path: std::path::PathBuf,
+        tx: Sender<WebViewEvent>,
+    ) {
+        use windows::Win32::System::Com::STREAM_SEEK_SET;
+        let Some(stream) = (unsafe { SHCreateMemStream(None) }) else {
+            let _ = tx.send(WebViewEvent::ActionNotice(
+                "Screenshot failed: could not create memory stream".to_string(),
+            ));
+            return;
+        };
+        let stream_cb = stream.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+            if hr.is_ok() {
+                let mut bytes = Vec::new();
+                unsafe {
+                    let _ = stream_cb.Seek(0, STREAM_SEEK_SET, None);
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        let mut read = 0u32;
+                        let r = stream_cb.Read(
+                            buf.as_mut_ptr() as *mut _,
+                            buf.len() as u32,
+                            Some(&mut read),
+                        );
+                        if read == 0 {
+                            break;
+                        }
+                        bytes.extend_from_slice(&buf[..read as usize]);
+                        if r.is_err() {
+                            break;
+                        }
+                    }
+                }
+                match std::fs::write(&path, &bytes) {
+                    Ok(()) => {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let _ = tx.send(WebViewEvent::ActionNotice(format!(
+                            "Screenshot saved: {name}"
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(WebViewEvent::ActionNotice(format!(
+                            "Screenshot save failed: {e}"
+                        )));
+                    }
+                }
+            } else {
+                let _ = tx.send(WebViewEvent::ActionNotice(
+                    "Screenshot capture failed".to_string(),
+                ));
+            }
+            Ok(())
+        }));
+        let _ = unsafe {
+            core.CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                &stream,
+                &handler,
+            )
+        };
+    }
+
+    pub fn print_to_pdf(&self, tab_id: u64, path: std::path::PathBuf) {
+        let core = {
+            let guard = self.tabs.lock();
+            let Some(tv) = guard.get(&tab_id) else {
+                return;
+            };
+            tv.core.clone()
+        };
+
+        let Ok(core7) = core.cast::<ICoreWebView2_7>() else {
+            let _ = self.tx.send(WebViewEvent::ActionNotice(
+                "PDF export is not supported by this WebView2 Runtime".to_string(),
+            ));
+            return;
+        };
+
+        let path_w = HSTRING::from(path.as_os_str());
+        let tx_pdf = self.tx.clone();
+        let path_cb = path.clone();
+        let handler = PrintToPdfCompletedHandler::create(Box::new(move |hr, ok| {
+            if hr.is_ok() && ok {
+                let name = path_cb
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path_cb.display().to_string());
+                let _ = tx_pdf.send(WebViewEvent::ActionNotice(format!("PDF saved: {name}")));
+            } else {
+                let _ = tx_pdf.send(WebViewEvent::ActionNotice("PDF export failed".to_string()));
+            }
+            Ok(())
+        }));
+        let _ = unsafe { core7.PrintToPdf(PCWSTR(path_w.as_ptr()), None, &handler) };
+    }
+
 
     pub fn apply_settings(&self, new_settings: AppSettings) {
         let old = self.settings.lock().clone();

@@ -2,6 +2,8 @@ pub mod models;
 pub mod proxy;
 pub mod services;
 pub mod storage;
+pub mod suggestions;
 pub mod tab_strip;
+pub mod updater;
 pub mod url_helper;
 pub mod web_fonts;
