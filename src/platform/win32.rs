@@ -290,3 +290,126 @@ pub fn save_file_dialog(
     }
     None
 }
+
+/// Shows a native Windows Open File dialog and returns the selected path, or None if cancelled.
+pub fn open_file_dialog(
+    owner: Option<HWND>,
+    title: &str,
+    filter_label: &str,
+    filter_pattern: &str,
+) -> Option<std::path::PathBuf> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let mut file_buf = vec![0u16; 2048];
+    let filter_str = format!("{filter_label}\0{filter_pattern}\0All Files (*.*)\0*.*\0\0");
+    let filter_w: Vec<u16> = filter_str.encode_utf16().collect();
+    let title_w: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+    let init_dir_w: Option<Vec<u16>> = dirs::download_dir().map(|d| {
+        let mut s: Vec<u16> = d.as_os_str().to_string_lossy().encode_utf16().collect();
+        s.push(0);
+        s
+    });
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner.unwrap_or_default(),
+        lpstrFilter: PCWSTR(filter_w.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrInitialDir: init_dir_w
+            .as_ref()
+            .map(|v| PCWSTR(v.as_ptr()))
+            .unwrap_or(PCWSTR::null()),
+        lpstrTitle: PCWSTR(title_w.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok.as_bool() {
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let path_str = String::from_utf16_lossy(&file_buf[..end]);
+        if !path_str.is_empty() {
+            return Some(std::path::PathBuf::from(path_str));
+        }
+    }
+    None
+}
+
+/// Shows the native folder picker and returns the chosen folder.
+pub fn pick_folder_dialog(owner: Option<HWND>, title: &str) -> Option<std::path::PathBuf> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+        BROWSEINFOW,
+    };
+    let title_w: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+    let bi = BROWSEINFOW {
+        hwndOwner: owner.unwrap_or_default(),
+        lpszTitle: PCWSTR(title_w.as_ptr()),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        ..Default::default()
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&bi) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 260];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, &mut buf) };
+    unsafe {
+        windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
+    }
+    if ok.as_bool() {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]);
+        if !s.is_empty() {
+            return Some(std::path::PathBuf::from(s));
+        }
+    }
+    None
+}
+
+fn shell_open(owner: Option<HWND>, file: &str, params: Option<&str>) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let file_w: Vec<u16> = format!("{file}\0").encode_utf16().collect();
+    let op_w: Vec<u16> = "open\0".encode_utf16().collect();
+    let params_w: Option<Vec<u16>> = params.map(|p| format!("{p}\0").encode_utf16().collect());
+    unsafe {
+        let _ = ShellExecuteW(
+            owner,
+            PCWSTR(op_w.as_ptr()),
+            PCWSTR(file_w.as_ptr()),
+            params_w
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Opens a downloaded file with its default application.
+pub fn open_path(owner: Option<HWND>, path: &str) {
+    if !path.is_empty() {
+        shell_open(owner, path, None);
+    }
+}
+
+/// Opens File Explorer with the file selected, or the folder itself if the file is gone.
+pub fn show_in_folder(owner: Option<HWND>, path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    if std::path::Path::new(path).exists() {
+        shell_open(owner, "explorer.exe", Some(&format!("/select,\"{path}\"")));
+    } else if let Some(parent) = std::path::Path::new(path).parent() {
+        shell_open(owner, &parent.to_string_lossy(), None);
+    }
+}

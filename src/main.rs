@@ -10,7 +10,7 @@ use crate::core::storage::StoragePaths;
 use crate::platform::ipc::EmbedConfig;
 use crate::core::updater;
 use crate::ui::browser_view::{
-    BrowserView, CloseTab, FocusAddressBar, NewTab, OpenDevTools, OpenFindBar, ReloadPage,
+    BrowserView, CloseTab, FocusAddressBar, NewTab, OpenCommandPalette, OpenDownloads, OpenDevTools, OpenFindBar, ReloadPage,
     ReopenClosedTab, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::ui::icons::BrowserAssets;
@@ -106,6 +106,8 @@ fn main() {
                 KeyBinding::new("ctrl-0", ZoomReset, Some("Browser")),
                 KeyBinding::new("f12", OpenDevTools, Some("Browser")),
                 KeyBinding::new("ctrl-shift-i", OpenDevTools, Some("Browser")),
+                KeyBinding::new("ctrl-shift-p", OpenCommandPalette, Some("Browser")),
+                KeyBinding::new("ctrl-j", OpenDownloads, Some("Browser")),
             ]);
 
             let win_bounds = if is_embedded {

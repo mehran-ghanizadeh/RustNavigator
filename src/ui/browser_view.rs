@@ -1,3 +1,7 @@
+use crate::core::command_palette::{
+    bookmark_history_entries, move_selection, rank_palette, PaletteCommand, PaletteEntry,
+    PaletteKind, PaletteTarget,
+};
 use crate::core::models::{
     AppSettings, BookmarkEntry, DownloadRecord, DownloadState, HistoryEntry, IpProxyType,
     ProxyMode, SavedTab, SessionData, StartupBehavior, TabLayout, ThemeMode, UiDensity,
@@ -22,7 +26,8 @@ use crate::ui::icons::{
     svg_icon, ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
     ICON_COPY, ICON_CORNER_DOWN_LEFT, ICON_GLOBE, ICON_HOME,
     ICON_MINUS, ICON_MORE_VERTICAL, ICON_PLUS, ICON_ROTATE_CW, ICON_SEARCH, ICON_SETTINGS,
-    ICON_SQUARE, ICON_STAR, ICON_STAR_FILLED, ICON_X,
+    ICON_SQUARE, ICON_STAR, ICON_STAR_FILLED, ICON_X, ICON_CAMERA, ICON_CLOCK, ICON_CODE,
+    ICON_DOWNLOAD, ICON_FILE_TEXT, ICON_PALETTE, ICON_SLIDERS,
 };
 use crate::ui::settings_view::render_settings_page;
 use crate::ui::text_input::{TextInput, TextInputEvent};
@@ -33,7 +38,7 @@ use crossbeam_channel::{unbounded, Receiver};
 use gpui::prelude::*;
 use gpui::{
     actions, div, px, rgba, Context, Entity, FocusHandle, Focusable, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Render, ScrollEvent, SharedString, Window, WindowControlArea,
+    MouseMoveEvent, MouseUpEvent, Render, ScrollEvent, ScrollHandle, SharedString, Window, WindowControlArea,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -51,7 +56,9 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
-        OpenDevTools
+        OpenDevTools,
+        OpenCommandPalette,
+        OpenDownloads
     ]
 );
 
@@ -125,6 +132,7 @@ const TAB_ACCENT_LINE_H: f32 = 2.0;
 const FIND_BAR_H: f32 = 34.0;
 const UPDATE_BANNER_H: f32 = 34.0;
 const NOTICE_BAR_H: f32 = 28.0;
+const PALETTE_VISIBLE_ROWS: usize = 10;
 
 #[derive(Debug, Clone, Copy)]
 pub struct DensityMetrics {
@@ -209,6 +217,12 @@ pub struct BrowserView {
     pub(crate) history: Vec<HistoryEntry>,
     pub(crate) downloads: Vec<DownloadRecord>,
     download_id_to_idx: HashMap<u64, usize>,
+    /// Per download: (last sample time, bytes at sample, smoothed bytes/sec).
+    download_speed: HashMap<u64, (Instant, i64, f64)>,
+    download_speed_now: HashMap<u64, f64>,
+    pub(crate) backup_include_history: bool,
+    pub(crate) backup_status: String,
+    pub(crate) pending_import: Option<crate::core::backup::BackupFile>,
 
     pub(crate) settings_section: SettingsSection,
     pub(crate) last_browsed_host: String,
@@ -229,6 +243,15 @@ pub struct BrowserView {
     addr_suggestions: Vec<AddressSuggestion>,
     addr_suggestions_open: bool,
     addr_suggestion_idx: Option<usize>,
+
+    // Command palette (Ctrl+Shift+P)
+    command_palette_open: bool,
+    palette_input: Entity<TextInput>,
+    pending_focus_palette: bool,
+    palette_entries: Vec<PaletteEntry>,
+    palette_results: Vec<usize>,
+    palette_selected: usize,
+    palette_scroll: ScrollHandle,
 
     // Action toast notice (screenshot/PDF)
     action_notice: Option<(String, Instant)>,
@@ -313,7 +336,22 @@ impl BrowserView {
         };
         let bookmarks = bookmarks_svc.load();
         let history = history_svc.load();
-        let downloads = downloads_svc.load();
+        let mut downloads = downloads_svc.load();
+        // Give legacy records stable ids and mark downloads interrupted by the last exit.
+        let mut used: std::collections::HashSet<u64> =
+            downloads.iter().map(|d| d.id).filter(|id| *id != 0).collect();
+        let mut legacy = 1u64;
+        for d in downloads.iter_mut() {
+            if d.id == 0 {
+                while used.contains(&legacy) {
+                    legacy += 1;
+                }
+                d.id = legacy;
+                used.insert(legacy);
+            }
+        }
+        crate::core::downloads::mark_unfinished_as_interrupted(&mut downloads);
+        downloads_svc.save(&downloads);
 
         // Curated favorites first, then all installed system fonts
         let curated = [
@@ -360,6 +398,14 @@ impl BrowserView {
             TextInput::new("Find in page...", palette, cx)
                 .with_select_all_on_focus(true)
                 .with_height(24.0)
+        });
+        let palette_input = cx.new(|cx| {
+            TextInput::new(
+                "Search commands, tabs, bookmarks, history   >  @  *  #",
+                palette,
+                cx,
+            )
+            .with_height(30.0)
         });
         let accent_input = cx.new(|cx| {
             let mut ti = TextInput::new("#0078D4", palette, cx).with_height(26.0);
@@ -467,6 +513,7 @@ impl BrowserView {
                 this.sync_overlay_visibility();
                 cx.notify();
             }
+            _ => {}
         })
         .detach();
 
@@ -501,6 +548,25 @@ impl BrowserView {
                 this.close_find_bar(cx);
             }
             _ => {}
+        })
+        .detach();
+
+        cx.subscribe(&palette_input, |this, _input, ev, cx| {
+            if !this.command_palette_open {
+                return;
+            }
+            match ev {
+                TextInputEvent::Changed(_) => {
+                    this.refresh_palette_results(cx);
+                }
+                TextInputEvent::ArrowDown => this.move_palette_selection(1, cx),
+                TextInputEvent::ArrowUp => this.move_palette_selection(-1, cx),
+                TextInputEvent::PageDown => this.move_palette_selection(PALETTE_VISIBLE_ROWS as isize, cx),
+                TextInputEvent::PageUp => this.move_palette_selection(-(PALETTE_VISIBLE_ROWS as isize), cx),
+                TextInputEvent::Submitted(_) => this.run_palette_selection(cx),
+                TextInputEvent::Escape => this.close_command_palette(cx),
+                _ => {}
+            }
         })
         .detach();
 
@@ -569,6 +635,11 @@ impl BrowserView {
             history,
             downloads,
             download_id_to_idx: HashMap::new(),
+            download_speed: HashMap::new(),
+            download_speed_now: HashMap::new(),
+            backup_include_history: false,
+            backup_status: String::new(),
+            pending_import: None,
             settings_section: SettingsSection::General,
             last_browsed_host: String::new(),
             available_ui_fonts,
@@ -584,6 +655,13 @@ impl BrowserView {
             addr_suggestions: Vec::new(),
             addr_suggestions_open: false,
             addr_suggestion_idx: None,
+            command_palette_open: false,
+            palette_input,
+            pending_focus_palette: false,
+            palette_entries: Vec::new(),
+            palette_results: Vec::new(),
+            palette_selected: 0,
+            palette_scroll: ScrollHandle::new(),
             action_notice: None,
             update_available: None,
             update_dismissed: false,
@@ -717,6 +795,8 @@ impl BrowserView {
                     mgr.set_active_tab(Some(aid));
                 }
             }
+            let max_dl = self.downloads.iter().map(|d| d.id).max().unwrap_or(0);
+            mgr.ensure_download_ids_above(max_dl);
             self.webview = Some(mgr);
             self.sync_webview_bounds(window);
             self.sync_overlay_visibility();
@@ -996,18 +1076,18 @@ impl BrowserView {
                     total_bytes,
                 } => {
                     let rec = DownloadRecord {
+                        id,
                         uri,
                         result_file_path: result_path,
                         state: DownloadState::InProgress,
                         bytes_received: 0,
                         total_bytes,
                         started_utc: Utc::now(),
+                        can_resume: false,
                     };
                     self.downloads.insert(0, rec);
-                    for v in self.download_id_to_idx.values_mut() {
-                        *v += 1;
-                    }
-                    self.download_id_to_idx.insert(id, 0);
+                    self.rebuild_download_index();
+                    self.download_speed.remove(&id);
                     self.downloads_svc.save(&self.downloads);
                 }
                 WebViewEvent::DownloadUpdated {
@@ -1015,14 +1095,44 @@ impl BrowserView {
                     bytes_received,
                     total_bytes,
                     state,
+                    can_resume,
+                    result_path,
                 } => {
                     if let Some(&idx) = self.download_id_to_idx.get(&id) {
+                        let now = Instant::now();
+                        let speed = {
+                            let entry = self
+                                .download_speed
+                                .entry(id)
+                                .or_insert((now, bytes_received, 0.0));
+                            let dt = now.duration_since(entry.0).as_secs_f64();
+                            if dt >= 0.4 {
+                                let inst = (bytes_received - entry.1).max(0) as f64 / dt;
+                                entry.2 = if entry.2 <= 0.0 {
+                                    inst
+                                } else {
+                                    entry.2 * 0.6 + inst * 0.4
+                                };
+                                entry.0 = now;
+                                entry.1 = bytes_received;
+                            }
+                            entry.2
+                        };
                         if let Some(dl) = self.downloads.get_mut(idx) {
                             dl.bytes_received = bytes_received;
                             if total_bytes > 0 {
                                 dl.total_bytes = total_bytes;
                             }
                             dl.state = state;
+                            dl.can_resume = can_resume;
+                            if !result_path.is_empty() {
+                                dl.result_file_path = result_path;
+                            }
+                        }
+                        if state == DownloadState::InProgress {
+                            self.download_speed_now.insert(id, speed);
+                        } else {
+                            self.download_speed_now.remove(&id);
                             self.downloads_svc.save(&self.downloads);
                         }
                     }
@@ -1079,6 +1189,12 @@ impl BrowserView {
                     }
                     WebViewShortcut::DevTools => {
                         self.open_devtools_current();
+                    }
+                    WebViewShortcut::CommandPalette => {
+                        self.toggle_command_palette(cx);
+                    }
+                    WebViewShortcut::Downloads => {
+                        self.open_downloads_page(cx);
                     }
                 },
                 WebViewEvent::FindResult {
@@ -1404,6 +1520,7 @@ impl BrowserView {
             &self.address_input,
             &self.hamburger_address_input,
             &self.find_input,
+            &self.palette_input,
             &self.accent_input,
             &self.proxy_host_input,
             &self.proxy_port_input,
@@ -2075,12 +2192,914 @@ impl BrowserView {
         list_div
     }
 
+    // ---------------------------------------------------------------- command palette
+
+    fn toggle_command_palette(&mut self, cx: &mut Context<Self>) {
+        if self.command_palette_open {
+            self.close_command_palette(cx);
+        } else {
+            self.open_command_palette(cx);
+        }
+    }
+
+    fn open_command_palette(&mut self, cx: &mut Context<Self>) {
+        self.tabs_menu_open = false;
+        self.hamburger_open = false;
+        self.addr_ctx_menu = None;
+        self.close_addr_suggestions();
+        self.ui_font_dropdown_open = false;
+        self.command_palette_open = true;
+        self.pending_focus_palette = true;
+        self.palette_input.update(cx, |ti, cx| ti.set_value("", cx));
+        self.palette_entries = self.build_palette_entries();
+        self.refresh_palette_results(cx);
+        self.sync_overlay_visibility();
+        cx.notify();
+    }
+
+    fn close_command_palette(&mut self, cx: &mut Context<Self>) {
+        if !self.command_palette_open {
+            return;
+        }
+        self.command_palette_open = false;
+        self.pending_focus_palette = false;
+        self.palette_entries.clear();
+        self.palette_results.clear();
+        self.palette_selected = 0;
+        self.sync_overlay_visibility();
+        cx.notify();
+    }
+
+    fn build_palette_entries(&self) -> Vec<PaletteEntry> {
+        use PaletteCommand as C;
+        let mut out = Vec::new();
+        let settings_active = self.is_settings_active();
+        let page_active = !settings_active && self.active_tab_id.is_some();
+        let active = self.active_tab();
+        let can_back = page_active && active.map(|t| t.can_go_back).unwrap_or(false);
+        let can_fwd = page_active && active.map(|t| t.can_go_forward).unwrap_or(false);
+        let page_url = active
+            .filter(|t| !t.is_settings && !t.url.is_empty() && !t.url.starts_with("about:"))
+            .map(|t| t.url.clone());
+        let is_bookmarked = page_url
+            .as_ref()
+            .map(|u| self.bookmarks.iter().any(|b| b.url.eq_ignore_ascii_case(u)))
+            .unwrap_or(false);
+
+        let mut add = |cmd: PaletteCommand,
+                       title: String,
+                       subtitle: &str,
+                       keywords: &str,
+                       shortcut: &'static str,
+                       enabled: bool| {
+            out.push(PaletteEntry::command(
+                cmd, title, subtitle, keywords, shortcut, enabled,
+            ));
+        };
+
+        add(C::NewTab, "New tab".into(), "", "open create", "Ctrl+T", self.settings.tabs_enabled);
+        add(C::CloseTab, "Close tab".into(), "", "close current", "Ctrl+W", self.active_tab_id.is_some());
+        add(
+            C::ReopenClosedTab,
+            "Reopen closed tab".into(),
+            self.closed_tabs.first().map(|c| c.title.clone()).unwrap_or_default().as_str(),
+            "restore recently closed",
+            "Ctrl+Shift+T",
+            !self.closed_tabs.is_empty(),
+        );
+        add(C::Reload, "Reload page".into(), "", "refresh", "F5", page_active);
+        add(C::Back, "Go back".into(), "", "previous", "", can_back);
+        add(C::Forward, "Go forward".into(), "", "next", "", can_fwd);
+        add(C::GoHome, "Go to home page".into(), &self.settings.home_page, "start", "", true);
+        add(C::FocusAddressBar, "Focus address bar".into(), "", "url location edit", "Ctrl+L", true);
+        add(C::FindInPage, "Find in page".into(), "", "search text", "Ctrl+F", page_active);
+
+        let zoom_pct = active.map(|t| (t.zoom * 100.0).round() as i32).unwrap_or(100);
+        let zoom_sub = format!("Current zoom {zoom_pct}%");
+        add(C::ZoomIn, "Zoom in".into(), &zoom_sub, "magnify larger", "Ctrl++", page_active);
+        add(C::ZoomOut, "Zoom out".into(), &zoom_sub, "smaller", "Ctrl+-", page_active);
+        add(C::ZoomReset, "Reset zoom".into(), &zoom_sub, "100%", "Ctrl+0", page_active && zoom_pct != 100);
+
+        add(C::SaveScreenshot, "Save screenshot".into(), "Full page as PNG", "capture image", "", page_active);
+        add(C::SavePdf, "Save page as PDF".into(), "", "print export", "", page_active);
+        add(C::DevTools, "Developer tools".into(), "", "devtools inspect console", "F12", page_active);
+        add(
+            C::BookmarkThisPage,
+            if is_bookmarked { "Remove bookmark for this page".into() } else { "Bookmark this page".into() },
+            "",
+            "star favorite",
+            "",
+            page_url.is_some(),
+        );
+        add(
+            C::ToggleBookmarksBar,
+            if self.settings.show_bookmarks_bar { "Hide bookmarks bar".into() } else { "Show bookmarks bar".into() },
+            "",
+            "toggle favorites bar",
+            "",
+            true,
+        );
+        let compact = self.settings.ui_density == UiDensity::Compact;
+        add(
+            C::ToggleDensity,
+            if compact { "Switch to Comfort density".into() } else { "Switch to Compact density".into() },
+            "",
+            "appearance spacing",
+            "",
+            true,
+        );
+        let horizontal = self.settings.tab_layout_enum() == TabLayout::Horizontal;
+        add(
+            C::ToggleTabLayout,
+            if horizontal { "Use vertical tabs".into() } else { "Use horizontal tabs".into() },
+            "",
+            "layout sidebar rail",
+            "",
+            self.settings.tabs_enabled,
+        );
+        add(
+            C::ToggleMobileView,
+            if self.settings.mobile_view { "Turn off mobile view".into() } else { "Turn on mobile view".into() },
+            "",
+            "responsive phone user agent",
+            "",
+            true,
+        );
+        if !self.is_embedded() {
+            add(
+                C::ToggleTheme,
+                if self.palette.is_dark { "Switch to light theme".into() } else { "Switch to dark theme".into() },
+                "",
+                "appearance dark light mode",
+                "",
+                true,
+            );
+        }
+        add(C::Settings, "Open settings".into(), "", "preferences options", "", true);
+        if !self.is_embedded() {
+            add(C::CheckForUpdates, "Check for updates".into(), "", "upgrade version github", "", !self.update_checking);
+        }
+        add(C::OpenDownloads, "Open downloads".into(), "", "download manager files", "Ctrl+J", true);
+        add(C::ClearCompletedDownloads, "Clear completed downloads".into(), "", "downloads clean", "", self.downloads.iter().any(|d| d.state == DownloadState::Completed));
+        add(C::ExportBackup, "Export settings and bookmarks".into(), "", "backup save transfer json", "", true);
+        add(C::ImportBackup, "Import settings and bookmarks".into(), "", "backup restore transfer json", "", true);
+        add(C::ExportBookmarksHtml, "Export bookmarks".into(), "HTML file for Chrome, Edge or Firefox", "backup", "", true);
+        add(C::ImportBookmarksHtml, "Import bookmarks".into(), "HTML file from Chrome, Edge or Firefox", "backup", "", true);
+        drop(add);
+
+        // Open tabs
+        for tab in &self.tabs {
+            let is_active = self.active_tab_id == Some(tab.id);
+            out.push(PaletteEntry {
+                kind: PaletteKind::Tab,
+                title: if tab.title.trim().is_empty() { "New Tab".into() } else { tab.title.clone() },
+                subtitle: if tab.is_settings {
+                    "Settings".into()
+                } else if is_active {
+                    format!("{}  (current)", tab.url)
+                } else {
+                    tab.url.clone()
+                },
+                keywords: String::new(),
+                shortcut: "",
+                enabled: true,
+                target: PaletteTarget::Tab(tab.id),
+                url: tab.url.clone(),
+            });
+        }
+
+        let (bm, hist) = bookmark_history_entries(&self.bookmarks, &self.history);
+        out.extend(bm);
+        out.extend(hist);
+        out
+    }
+
+    fn refresh_palette_results(&mut self, cx: &mut Context<Self>) {
+        let query = self.palette_input.read(cx).value().to_string();
+        self.palette_results = rank_palette(&query, &self.palette_entries, 80);
+        self.palette_selected = 0;
+        self.palette_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.palette_results.len();
+        if len == 0 {
+            return;
+        }
+        self.palette_selected = move_selection(self.palette_selected, len, delta);
+        self.palette_scroll.scroll_to_item(self.palette_selected);
+        cx.notify();
+    }
+
+    fn run_palette_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(&idx) = self.palette_results.get(self.palette_selected) else {
+            return;
+        };
+        self.run_palette_entry(idx, cx);
+    }
+
+    fn run_palette_entry(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.palette_entries.get(idx) else {
+            return;
+        };
+        if !entry.enabled {
+            return;
+        }
+        let target = entry.target.clone();
+        self.close_command_palette(cx);
+        match target {
+            PaletteTarget::Command(cmd) => self.run_palette_command(cmd, cx),
+            PaletteTarget::Tab(id) => {
+                if self.tabs.iter().any(|t| t.id == id) {
+                    self.activate_tab(id, cx);
+                }
+            }
+            PaletteTarget::Url(url) => {
+                self.navigate_input_with_mode(&url, false, cx);
+            }
+        }
+    }
+
+    fn run_palette_command(&mut self, cmd: PaletteCommand, cx: &mut Context<Self>) {
+        use PaletteCommand as C;
+        match cmd {
+            C::NewTab => {
+                if self.settings.tabs_enabled {
+                    self.open_new_tab(None, true, cx);
+                    self.pending_focus_address_bar = true;
+                }
+            }
+            C::CloseTab => {
+                if let Some(id) = self.active_tab_id {
+                    self.close_tab(id, cx);
+                }
+            }
+            C::ReopenClosedTab => self.reopen_closed_tab(0, cx),
+            C::Reload => {
+                if !self.is_settings_active() {
+                    if let (Some(id), Some(wv)) = (self.active_tab_id, &self.webview) {
+                        wv.reload(id);
+                    }
+                }
+            }
+            C::Back => {
+                if let (Some(id), Some(wv)) = (self.active_tab_id, &self.webview) {
+                    wv.go_back(id);
+                }
+            }
+            C::Forward => {
+                if let (Some(id), Some(wv)) = (self.active_tab_id, &self.webview) {
+                    wv.go_forward(id);
+                }
+            }
+            C::GoHome => {
+                let home = self.settings.home_page.clone();
+                self.navigate_from_bar(&home, cx);
+            }
+            C::FocusAddressBar => {
+                if !self.settings.show_toolbar {
+                    self.hamburger_open = true;
+                    self.sync_overlay_visibility();
+                }
+                self.pending_focus_address_bar = true;
+            }
+            C::FindInPage => self.open_find_bar(cx),
+            C::ZoomIn => self.step_zoom_in(cx),
+            C::ZoomOut => self.step_zoom_out(cx),
+            C::ZoomReset => self.reset_zoom(cx),
+            C::SaveScreenshot => self.save_screenshot_current(cx),
+            C::SavePdf => self.save_pdf_current(cx),
+            C::DevTools => self.open_devtools_current(),
+            C::BookmarkThisPage => self.toggle_bookmark_current(cx),
+            C::ToggleBookmarksBar => {
+                self.settings.show_bookmarks_bar = !self.settings.show_bookmarks_bar;
+                self.save_and_apply_settings(cx);
+            }
+            C::ToggleDensity => {
+                let next = if self.settings.ui_density == UiDensity::Compact {
+                    UiDensity::Comfort
+                } else {
+                    UiDensity::Compact
+                };
+                self.set_ui_density(next, cx);
+            }
+            C::ToggleTabLayout => {
+                let next = if self.settings.tab_layout_enum() == TabLayout::Horizontal {
+                    TabLayout::Vertical
+                } else {
+                    TabLayout::Horizontal
+                };
+                self.set_tab_layout(next, cx);
+            }
+            C::ToggleMobileView => {
+                self.settings.mobile_view = !self.settings.mobile_view;
+                self.save_and_apply_settings(cx);
+            }
+            C::ToggleTheme => {
+                if !self.is_embedded() {
+                    let next = if self.palette.is_dark { ThemeMode::Light } else { ThemeMode::Dark };
+                    self.set_theme_mode(next, cx);
+                }
+            }
+            C::Settings => self.open_settings_tab(cx),
+            C::CheckForUpdates => self.trigger_update_check(true, cx),
+            C::OpenDownloads => self.open_downloads_page(cx),
+            C::ClearCompletedDownloads => self.clear_completed_downloads(cx),
+            C::ExportBackup | C::ImportBackup | C::ExportBookmarksHtml | C::ImportBookmarksHtml => {
+                self.settings_section = SettingsSection::General;
+                self.open_settings_tab(cx);
+                match cmd {
+                    C::ExportBackup => self.export_backup(cx),
+                    C::ImportBackup => self.import_backup(cx),
+                    C::ExportBookmarksHtml => self.export_bookmarks_html(cx),
+                    _ => self.import_bookmarks_html(cx),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn tab_favicon_for_entry(&self, entry: &PaletteEntry) -> Option<Arc<gpui::Image>> {
+        if let PaletteTarget::Tab(id) = &entry.target {
+            return self
+                .tabs
+                .iter()
+                .find(|t| t.id == *id)
+                .and_then(|t| t.favicon_img.clone());
+        }
+        self.tabs
+            .iter()
+            .find(|t| !t.is_settings && t.url.eq_ignore_ascii_case(&entry.url))
+            .and_then(|t| t.favicon_img.clone())
+    }
+
+    fn palette_command_icon(cmd: PaletteCommand) -> &'static str {
+        use PaletteCommand as C;
+        match cmd {
+            C::NewTab => ICON_PLUS,
+            C::CloseTab => ICON_X,
+            C::ReopenClosedTab => ICON_ROTATE_CW,
+            C::Reload => ICON_ROTATE_CW,
+            C::Back => ICON_ARROW_LEFT,
+            C::Forward => ICON_ARROW_RIGHT,
+            C::GoHome => ICON_HOME,
+            C::FocusAddressBar => ICON_SEARCH,
+            C::FindInPage => ICON_SEARCH,
+            C::ZoomIn | C::ZoomOut | C::ZoomReset => ICON_SEARCH,
+            C::SaveScreenshot => ICON_CAMERA,
+            C::SavePdf => ICON_FILE_TEXT,
+            C::DevTools => ICON_CODE,
+            C::BookmarkThisPage | C::ToggleBookmarksBar => ICON_STAR,
+            C::ToggleDensity | C::ToggleTabLayout | C::ToggleMobileView => ICON_SLIDERS,
+            C::ToggleTheme => ICON_PALETTE,
+            C::Settings => ICON_SETTINGS,
+            C::CheckForUpdates | C::OpenDownloads | C::ClearCompletedDownloads => ICON_DOWNLOAD,
+            C::ExportBackup | C::ExportBookmarksHtml => ICON_DOWNLOAD,
+            C::ImportBackup | C::ImportBookmarksHtml => ICON_FILE_TEXT,
+        }
+    }
+
+    fn render_command_palette(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let d = self.density();
+        let compact = self.settings.ui_density == UiDensity::Compact;
+        let row_h: f32 = if compact { 38.0 } else { 44.0 };
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let width = 580.0_f32.min(vp_w - 24.0).max(260.0);
+        let left = ((vp_w - width) / 2.0).max(8.0);
+        let mut top = if self.is_embedded() { 0.0 } else { d.titlebar_h };
+        top += 44.0;
+        let list_max = (row_h * PALETTE_VISIBLE_ROWS as f32)
+            .min((vp_h - top - 70.0).max(row_h * 3.0));
+
+        let mut list = div()
+            .id("command_palette_list")
+            .track_scroll(&self.palette_scroll)
+            .max_h(px(list_max))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .px(px(6.0))
+            .pb(px(6.0));
+
+        if self.palette_results.is_empty() {
+            list = list.child(
+                div()
+                    .h(px(row_h))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(p.muted_fg)
+                    .child("No matching results"),
+            );
+        }
+
+        for (row, &idx) in self.palette_results.iter().enumerate() {
+            let Some(entry) = self.palette_entries.get(idx) else {
+                continue;
+            };
+            let selected = row == self.palette_selected;
+            let enabled = entry.enabled;
+            let fg = if enabled { p.chrome_fg } else { p.muted_fg };
+            let sub_fg = p.muted_fg;
+
+            let fav_img = if entry.kind == PaletteKind::Command {
+                None
+            } else {
+                self.tab_favicon_for_entry(entry)
+                    .or_else(|| self.bookmark_favicons.get(&entry.url.to_ascii_lowercase()).cloned())
+            };
+            let is_settings_tab = entry.kind == PaletteKind::Tab
+                && matches!(&entry.target, PaletteTarget::Tab(id) if self.tabs.iter().any(|t| t.id == *id && t.is_settings));
+
+            let icon: gpui::AnyElement = if let Some(img) = fav_img {
+                gpui::img(img).size(px(15.0)).flex_shrink_0().into_any_element()
+            } else {
+                let (path, color) = match (&entry.target, entry.kind) {
+                    (PaletteTarget::Command(cmd), _) => (Self::palette_command_icon(*cmd), p.muted_fg),
+                    (_, PaletteKind::Tab) if is_settings_tab => (ICON_SETTINGS, p.muted_fg),
+                    (_, PaletteKind::Tab) => (ICON_GLOBE, p.muted_fg),
+                    (_, PaletteKind::Bookmark) => (ICON_STAR_FILLED, p.accent),
+                    _ => (ICON_CLOCK, p.muted_fg),
+                };
+                svg_icon(path, 14.0, if enabled { color } else { p.muted_fg }).into_any_element()
+            };
+
+            let badge = entry.kind.badge();
+            let shortcut = entry.shortcut;
+            let title = entry.title.clone();
+            let subtitle = entry.subtitle.clone();
+
+            list = list.child(
+                div()
+                    .id(("palette_row", row))
+                    .h(px(row_h))
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .when(selected, |s| s.bg(p.title_hover))
+                    .when(enabled, |s| s.cursor_pointer())
+                    .when(!enabled, |s| s.opacity(0.5))
+                    .on_mouse_move(cx.listener(move |this, _ev: &MouseMoveEvent, _w, cx| {
+                        if this.palette_selected != row {
+                            this.palette_selected = row;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _w, cx| {
+                            cx.stop_propagation();
+                            this.run_palette_entry(idx, cx);
+                        }),
+                    )
+                    .child(div().w(px(18.0)).flex().items_center().justify_center().child(icon))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(17.0))
+                                    .text_color(fg)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .when(!subtitle.is_empty(), |s| {
+                                s.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .line_height(px(14.0))
+                                        .text_color(sub_fg)
+                                        .truncate()
+                                        .child(subtitle),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(p.border)
+                            .text_size(px(9.5))
+                            .text_color(p.muted_fg)
+                            .child(badge),
+                    )
+                    .when(!shortcut.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .flex_shrink_0()
+                                .min_w(px(64.0))
+                                .flex()
+                                .justify_end()
+                                .text_size(px(10.5))
+                                .text_color(p.muted_fg)
+                                .child(shortcut),
+                        )
+                    }),
+            );
+        }
+
+        div()
+            .id("command_palette_panel")
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .w(px(width))
+            .bg(p.panel_bg)
+            .border_1()
+            .border_color(p.border)
+            .rounded(px(10.0))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(10.0))
+                    .pt(px(10.0))
+                    .pb(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(svg_icon(ICON_SEARCH, 14.0, p.muted_fg))
+                    .child(div().flex_1().child(self.palette_input.clone())),
+            )
+            .child(div().h(px(1.0)).mx(px(6.0)).mb(px(4.0)).bg(p.border))
+            .child(list)
+    }
+
+    // ---------------------------------------------------------------- downloads
+
+    fn rebuild_download_index(&mut self) {
+        self.download_id_to_idx.clear();
+        for (i, d) in self.downloads.iter().enumerate() {
+            self.download_id_to_idx.insert(d.id, i);
+        }
+    }
+
+    fn open_downloads_page(&mut self, cx: &mut Context<Self>) {
+        self.settings_section = SettingsSection::Downloads;
+        self.open_settings_tab(cx);
+    }
+
+    pub(crate) fn download_speed_of(&self, id: u64) -> f64 {
+        self.download_speed_now.get(&id).copied().unwrap_or(0.0)
+    }
+
+    pub(crate) fn pause_download(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(ref wv) = self.webview {
+            wv.pause_download(id);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn resume_download(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(ref wv) = self.webview {
+            wv.resume_download(id);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_download(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(ref wv) = self.webview {
+            wv.cancel_download(id);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn retry_download(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(uri) = self.downloads.iter().find(|d| d.id == id).map(|d| d.uri.clone()) else {
+            return;
+        };
+        if uri.is_empty() {
+            return;
+        }
+        let ok = self
+            .webview
+            .as_ref()
+            .map(|wv| wv.retry_download(&uri))
+            .unwrap_or(false);
+        if !ok {
+            self.action_notice = Some(("Could not restart the download".into(), Instant::now()));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_download_file(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(dl) = self.downloads.iter().find(|d| d.id == id) {
+            let path = dl.result_file_path.clone();
+            if std::path::Path::new(&path).exists() {
+                let owner = self.own_hwnd.map(|h| windows::Win32::Foundation::HWND(h as *mut _));
+                win32::open_path(owner, &path);
+            } else {
+                self.action_notice = Some(("The downloaded file no longer exists".into(), Instant::now()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn show_download_in_folder(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(dl) = self.downloads.iter().find(|d| d.id == id) {
+            let path = dl.result_file_path.clone();
+            let owner = self.own_hwnd.map(|h| windows::Win32::Foundation::HWND(h as *mut _));
+            win32::show_in_folder(owner, &path);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_download(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(pos) = self.downloads.iter().position(|d| d.id == id) {
+            let st = self.downloads[pos].state;
+            if st == DownloadState::InProgress || st == DownloadState::Paused {
+                if let Some(ref wv) = self.webview {
+                    wv.cancel_download(id);
+                }
+            }
+            self.downloads.remove(pos);
+            self.rebuild_download_index();
+            self.download_speed.remove(&id);
+            self.download_speed_now.remove(&id);
+            self.downloads_svc.save(&self.downloads);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_completed_downloads(&mut self, cx: &mut Context<Self>) {
+        crate::core::downloads::clear_completed(&mut self.downloads);
+        self.rebuild_download_index();
+        self.downloads_svc.save(&self.downloads);
+        cx.notify();
+    }
+
+    pub(crate) fn choose_download_folder(&mut self, cx: &mut Context<Self>) {
+        let owner = self.own_hwnd.map(|h| windows::Win32::Foundation::HWND(h as *mut _));
+        if let Some(dir) = win32::pick_folder_dialog(owner, "Choose download folder") {
+            self.settings.download_folder = dir.to_string_lossy().to_string();
+            self.save_and_apply_settings(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reset_download_folder(&mut self, cx: &mut Context<Self>) {
+        self.settings.download_folder.clear();
+        self.save_and_apply_settings(cx);
+    }
+
+    pub(crate) fn effective_download_folder_display(&self) -> String {
+        crate::webview::manager::effective_download_folder(&self.settings)
+            .to_string_lossy()
+            .to_string()
+    }
+
+    // ---------------------------------------------------------------- export / import
+
+    fn dialog_owner(&self) -> Option<windows::Win32::Foundation::HWND> {
+        self.own_hwnd.map(|h| windows::Win32::Foundation::HWND(h as *mut _))
+    }
+
+    pub(crate) fn export_backup(&mut self, cx: &mut Context<Self>) {
+        use crate::core::backup;
+        let name = format!(
+            "RustNavigator-backup-{}.json",
+            chrono::Local::now().format("%Y%m%d")
+        );
+        let Some(path) = win32::save_file_dialog(
+            self.dialog_owner(),
+            "Export settings and bookmarks",
+            &name,
+            "RustNavigator backup (*.json)",
+            "json",
+        ) else {
+            return;
+        };
+        let history = if self.backup_include_history {
+            Some(self.history.as_slice())
+        } else {
+            None
+        };
+        let backup = backup::build_backup(
+            &self.settings,
+            &self.bookmarks,
+            &self.site_zooms,
+            history,
+            crate::core::updater::CURRENT_VERSION,
+        );
+        self.backup_status = match backup::backup_to_json(&backup) {
+            Ok(json) => match std::fs::write(&path, json) {
+                Ok(()) => format!(
+                    "Exported {} bookmark(s){} to {}",
+                    backup.bookmarks.len(),
+                    if backup.history.is_some() { " and history" } else { "" },
+                    path.display()
+                ),
+                Err(e) => format!("Could not write the file: {e}"),
+            },
+            Err(e) => e,
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn import_backup(&mut self, cx: &mut Context<Self>) {
+        use crate::core::backup;
+        let Some(path) = win32::open_file_dialog(
+            self.dialog_owner(),
+            "Import settings and bookmarks",
+            "RustNavigator backup (*.json)",
+            "*.json",
+        ) else {
+            return;
+        };
+        self.pending_import = None;
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match backup::parse_backup(&text) {
+                Ok(b) => {
+                    self.backup_status = format!("Loaded {}", path.display());
+                    self.pending_import = Some(b);
+                }
+                Err(e) => self.backup_status = e,
+            },
+            Err(e) => self.backup_status = format!("Could not read the file: {e}"),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_pending_import(&mut self, cx: &mut Context<Self>) {
+        self.pending_import = None;
+        self.backup_status = "Import cancelled".into();
+        cx.notify();
+    }
+
+    pub(crate) fn apply_pending_import(
+        &mut self,
+        mode: crate::core::backup::BookmarkImportMode,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::core::backup::{self, BookmarkImportMode};
+        let Some(b) = self.pending_import.take() else {
+            return;
+        };
+        let mut parts = Vec::new();
+        match mode {
+            BookmarkImportMode::Merge => {
+                let added = backup::merge_bookmarks(&mut self.bookmarks, &b.bookmarks);
+                parts.push(format!("{added} bookmark(s) added"));
+            }
+            BookmarkImportMode::Replace => {
+                self.bookmarks = b.bookmarks.clone();
+                parts.push(format!("{} bookmark(s) restored", self.bookmarks.len()));
+            }
+        }
+        self.bookmarks_svc.save(&self.bookmarks);
+        self.reload_bookmark_favicons();
+
+        backup::merge_site_zoom(&mut self.site_zooms, &b.site_zoom);
+        self.zoom_svc.save(&self.site_zooms);
+
+        if let Some(hist) = &b.history {
+            let mut keys: std::collections::HashSet<String> = self
+                .history
+                .iter()
+                .map(|h| format!("{}|{}", h.url, h.visited_utc.timestamp()))
+                .collect();
+            let mut added = 0;
+            for h in hist {
+                if keys.insert(format!("{}|{}", h.url, h.visited_utc.timestamp())) {
+                    self.history.push(h.clone());
+                    added += 1;
+                }
+            }
+            self.history.sort_by(|a, c| c.visited_utc.cmp(&a.visited_utc));
+            self.history_svc.save(&self.history);
+            parts.push(format!("{added} history entries added"));
+        }
+
+        if let Some(imported) = &b.settings {
+            let merged = backup::merge_settings(&self.settings, imported);
+            let density_changed = merged.ui_density != self.settings.ui_density;
+            self.settings = merged;
+            if self.is_embedded() {
+                // Keep the Visual Studio theme in embedded mode.
+                self.settings_svc.save(&self.settings);
+                if let Some(ref wv) = self.webview {
+                    wv.apply_settings(self.settings.clone());
+                }
+            } else {
+                self.save_and_apply_settings(cx);
+            }
+            if density_changed {
+                let d = self.settings.ui_density;
+                self.set_ui_density(d, cx);
+            }
+            self.sync_proxy_inputs_from_settings(cx);
+            parts.push("settings applied".into());
+        }
+        self.backup_status = format!("Import complete: {}", parts.join(", "));
+        cx.notify();
+    }
+
+    fn reload_bookmark_favicons(&mut self) {
+        self.bookmark_favicons.clear();
+        for bm in &self.bookmarks {
+            if let Some(ref b64) = bm.icon {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                    if let Some(img) = decode_image_from_bytes(bytes) {
+                        self.bookmark_favicons.insert(bm.url.to_ascii_lowercase(), img);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_proxy_inputs_from_settings(&mut self, cx: &mut Context<Self>) {
+        let s = self.settings.proxy.clone();
+        self.proxy_draft_mode = s.resolved_mode();
+        self.proxy_draft_type = IpProxyType::from_str_lossy(&s.r#type);
+        self.proxy_host_input.update(cx, |ti, cx| ti.set_value(s.host.clone(), cx));
+        self.proxy_port_input.update(cx, |ti, cx| {
+            ti.set_value(if s.port > 0 { s.port.to_string() } else { String::new() }, cx)
+        });
+        self.proxy_user_input.update(cx, |ti, cx| ti.set_value(s.username.clone(), cx));
+        let plain = dpapi::unprotect(&s.password_protected);
+        self.proxy_pass_input.update(cx, |ti, cx| ti.set_value(plain, cx));
+        self.proxy_url_input.update(cx, |ti, cx| ti.set_value(s.url.clone(), cx));
+        self.proxy_url_header_input
+            .update(cx, |ti, cx| ti.set_value(s.effective_url_header_name(), cx));
+        self.proxy_no_redirect_header_input
+            .update(cx, |ti, cx| ti.set_value(s.effective_no_redirect_header_name(), cx));
+        self.accent_input
+            .update(cx, |ti, cx| ti.set_value(self.settings.accent_color.clone(), cx));
+    }
+
+    pub(crate) fn export_bookmarks_html(&mut self, cx: &mut Context<Self>) {
+        let name = format!("bookmarks_{}.html", chrono::Local::now().format("%Y_%m_%d"));
+        let Some(path) = win32::save_file_dialog(
+            self.dialog_owner(),
+            "Export bookmarks",
+            &name,
+            "Bookmark HTML file (*.html)",
+            "html",
+        ) else {
+            return;
+        };
+        let html = crate::core::backup::bookmarks_to_netscape_html(&self.bookmarks);
+        self.backup_status = match std::fs::write(&path, html) {
+            Ok(()) => format!("Exported {} bookmark(s) to {}", self.bookmarks.len(), path.display()),
+            Err(e) => format!("Could not write the file: {e}"),
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn import_bookmarks_html(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = win32::open_file_dialog(
+            self.dialog_owner(),
+            "Import bookmarks",
+            "Bookmark HTML files (*.html;*.htm)",
+            "*.html;*.htm",
+        ) else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match crate::core::backup::parse_netscape_html(&text) {
+                Ok(list) => {
+                    let found = list.len();
+                    let added = crate::core::backup::merge_bookmarks(&mut self.bookmarks, &list);
+                    self.bookmarks_svc.save(&self.bookmarks);
+                    self.reload_bookmark_favicons();
+                    self.backup_status = format!(
+                        "Imported {added} new bookmark(s) from {found} found in {}",
+                        path.display()
+                    );
+                }
+                Err(e) => self.backup_status = e,
+            },
+            Err(e) => self.backup_status = format!("Could not read the file: {e}"),
+        }
+        cx.notify();
+    }
+
     fn sync_overlay_visibility(&self) {
         let hide = self.is_settings_active()
             || self.tabs_menu_open
             || self.hamburger_open
             || self.addr_ctx_menu.is_some()
-            || self.addr_suggestions_open;
+            || self.addr_suggestions_open
+            || self.command_palette_open;
         if let Some(ref wv) = self.webview {
             wv.set_overlay_hidden(hide);
         }
@@ -2921,6 +3940,51 @@ impl BrowserView {
                     this.navigate_from_bar(&raw, cx);
                 }),
             )
+            .when(crate::core::downloads::aggregate_progress(&self.downloads).0 > 0, |this| {
+                let (count, frac) = crate::core::downloads::aggregate_progress(&self.downloads);
+                this.child(
+                    div()
+                        .id("nav_downloads")
+                        .relative()
+                        .h(px(d.toolbar_btn))
+                        .px(px(6.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.title_hover))
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.open_downloads_page(cx);
+                        }))
+                        .child(svg_icon(ICON_DOWNLOAD, d.toolbar_icon - 0.5, p.chrome_fg))
+                        .when(count > 1, |s| {
+                            s.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted_fg)
+                                    .child(count.to_string()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(5.0))
+                                .right(px(5.0))
+                                .bottom(px(2.0))
+                                .h(px(2.0))
+                                .rounded(px(1.0))
+                                .bg(p.border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(frac.unwrap_or(0.15)))
+                                        .bg(p.accent),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("nav_star")
@@ -3203,6 +4267,10 @@ impl BrowserView {
                 this.sync_overlay_visibility();
                 this.toggle_bookmark_current(cx);
             }))
+            .child(self.menu_row("hm_palette", "Command palette (Ctrl+Shift+P)", cx, |this, cx| {
+                this.hamburger_open = false;
+                this.open_command_palette(cx);
+            }))
             .child(self.menu_row("hm_find", "Find in page (Ctrl+F)", cx, |this, cx| {
                 this.hamburger_open = false;
                 this.sync_overlay_visibility();
@@ -3219,6 +4287,11 @@ impl BrowserView {
                 this.sync_overlay_visibility();
                 this.open_devtools_current();
                 cx.notify();
+            }))
+            .child(self.menu_row("hm_downloads", "Downloads (Ctrl+J)", cx, |this, cx| {
+                this.hamburger_open = false;
+                this.sync_overlay_visibility();
+                this.open_downloads_page(cx);
             }))
             .child(self.menu_row("hm_settings", "Settings", cx, |this, cx| {
                 this.open_settings_tab(cx);
@@ -3399,6 +4472,11 @@ impl Render for BrowserView {
             win32::focus_window_hwnd(window);
             self.find_input
                 .update(cx, |ti, cx| ti.focus_and_select_all(window, cx));
+        } else if self.pending_focus_palette && self.command_palette_open {
+            self.pending_focus_palette = false;
+            win32::focus_window_hwnd(window);
+            self.palette_input
+                .update(cx, |ti, cx| ti.focus_and_select_all(window, cx));
         } else if self.pending_focus_window {
             self.pending_focus_window = false;
             win32::focus_window_hwnd(window);
@@ -3415,7 +4493,8 @@ impl Render for BrowserView {
         let has_overlay = self.tabs_menu_open
             || self.hamburger_open
             || self.addr_ctx_menu.is_some()
-            || self.addr_suggestions_open;
+            || self.addr_suggestions_open
+            || self.command_palette_open;
 
         div()
             .id("browser_root")
@@ -3467,6 +4546,12 @@ impl Render for BrowserView {
             }))
             .on_action(cx.listener(|this, _: &OpenDevTools, _w, _cx| {
                 this.open_devtools_current();
+            }))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, _w, cx| {
+                this.toggle_command_palette(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenDownloads, _w, cx| {
+                this.open_downloads_page(cx);
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
                 if this.dragging_splitter {
@@ -3558,6 +4643,12 @@ impl Render for BrowserView {
                                 this.hamburger_open = false;
                                 this.addr_ctx_menu = None;
                                 this.addr_suggestions_open = false;
+                                if this.command_palette_open {
+                                    this.command_palette_open = false;
+                                    this.pending_focus_palette = false;
+                                    this.palette_entries.clear();
+                                    this.palette_results.clear();
+                                }
                                 this.sync_overlay_visibility();
                                 cx.notify();
                             }),
@@ -3575,6 +4666,9 @@ impl Render for BrowserView {
             })
             .when(self.addr_suggestions_open, |this| {
                 this.child(self.render_addr_suggestions(cx))
+            })
+            .when(self.command_palette_open, |this| {
+                this.child(self.render_command_palette(window, cx))
             })
     }
 }

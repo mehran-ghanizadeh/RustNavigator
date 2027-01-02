@@ -1,3 +1,6 @@
+pub mod backup;
+pub mod command_palette;
+pub mod downloads;
 pub mod models;
 pub mod proxy;
 pub mod services;

@@ -209,6 +209,11 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub last_update_check_utc: Option<DateTime<Utc>>,
+    /// Folder for downloads. Empty means the user's Downloads folder.
+    #[serde(default)]
+    pub download_folder: String,
+    #[serde(default)]
+    pub ask_download_location: bool,
 }
 
 impl Default for AppSettings {
@@ -238,6 +243,8 @@ impl Default for AppSettings {
             startup_behavior: StartupBehavior::Restore,
             auto_check_updates: true,
             last_update_check_utc: None,
+            download_folder: String::new(),
+            ask_download_location: false,
         }
     }
 }
@@ -383,16 +390,23 @@ pub struct HistoryEntry {
     pub visited_utc: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum DownloadState {
+    #[default]
     InProgress,
+    Paused,
     Completed,
     Interrupted,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
+#[derive(Default)]
 pub struct DownloadRecord {
+    /// Stable identifier persisted across restarts.
+    #[serde(default)]
+    pub id: u64,
     #[serde(default)]
     pub uri: String,
     #[serde(default)]
@@ -405,6 +419,9 @@ pub struct DownloadRecord {
     pub total_bytes: i64,
     #[serde(default = "Utc::now")]
     pub started_utc: DateTime<Utc>,
+    /// Whether an interrupted download can be resumed by the live operation.
+    #[serde(default)]
+    pub can_resume: bool,
 }
 
 fn default_download_state() -> DownloadState {

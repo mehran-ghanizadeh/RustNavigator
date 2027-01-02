@@ -18,6 +18,8 @@ pub enum TextInputEvent {
     Escape,
     ArrowUp,
     ArrowDown,
+    PageUp,
+    PageDown,
     RightClicked { x: f32, y: f32 },
 }
 
@@ -328,6 +330,12 @@ impl TextInput {
             }
             "down" => {
                 cx.emit(TextInputEvent::ArrowDown);
+            }
+            "pageup" => {
+                cx.emit(TextInputEvent::PageUp);
+            }
+            "pagedown" => {
+                cx.emit(TextInputEvent::PageDown);
             }
             "backspace" => {
                 if self.delete_selection() {

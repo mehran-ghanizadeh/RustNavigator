@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.2.0] - 2027-01-02
+
+### Added
+
+- **Command palette** (`Ctrl+Shift+P`, also available from the hamburger menu as **Command palette**): a centered floating panel near the top of the window with a search field and a scrollable list of about 10 rows. Each row shows an icon (command icon or site favicon), a title, a secondary line, a small type badge (Command, Tab, Bookmark or History) and a right-aligned shortcut hint.
+- Palette sources: browser commands (new tab, close tab, reopen closed tab, reload, back, forward, home page, focus address bar, find in page, zoom in/out/reset, save screenshot, save page as PDF, developer tools, bookmark or unbookmark this page, show or hide the bookmarks bar, switch Compact/Comfort density, switch horizontal/vertical tabs, toggle mobile view, toggle light/dark theme, open settings and check for updates), open tabs, bookmarks and browsing history. Commands that do not apply right now (for example Back with no history) are shown dimmed, and theme and update commands are hidden in the Visual Studio embedded mode.
+- Fuzzy matching with subsequence search, bonuses for prefix and word-start matches and consecutive characters, and multi-word queries where every word must match. Results are ranked across all sources.
+- Prefix filters: `>` limits results to commands, `@` to open tabs, `*` to bookmarks and `#` to history. With an empty query the palette lists commands followed by the open tabs.
+- Palette keys: `Up`/`Down` move the selection with wrapping, `PageUp`/`PageDown` jump by a page, `Enter` or a click runs the selected row, and `Esc` or a click outside closes the palette. Hovering highlights a row, and the list scrolls to keep the selection visible.
+- `Ctrl+Shift+P` also opens the palette while a web page has keyboard focus; the page is hidden behind the palette and keyboard focus moves to the palette search field.
+- **Export and import of settings and bookmarks** (Settings -> General -> **Export and import**): **Export…** writes a single JSON backup (`RustNavigator-backup-YYYYMMDD.json`) containing a format version, the app version, all settings, bookmarks with their cached favicons and per-site zoom, with an optional **Include browsing history** checkbox. The saved proxy password is never written to the file. **Import…** validates the file, shows a preview with the bookmark, zoom, settings and history counts, and offers **Merge bookmarks** (duplicates detected by URL) or **Replace bookmarks**; imported settings are applied immediately, while the local proxy password and window placement are kept.
+- **Bookmark HTML export and import**: **Export bookmarks** and **Import bookmarks** read and write the standard Netscape bookmark HTML format used by Chrome, Edge and Firefox (folders are flattened and duplicates skipped).
+- **Download manager** (Settings -> Downloads, `Ctrl+J`, or the hamburger menu): each download shows a progress bar, received and total size, speed and estimated time remaining, with **Pause**, **Resume** (when the download can resume), **Cancel**, **Open file**, **Show in folder**, **Remove** and **Retry** for failed, interrupted or cancelled downloads, built on WebView2 `ICoreWebView2DownloadOperation`. A **Clear completed** button removes finished items, and the list is kept across restarts (downloads that were running when the app closed are shown as interrupted).
+- **Download indicator** in the toolbar while downloads are active, showing the number of active downloads and their combined progress; clicking it opens Downloads.
+- **Download settings**: a configurable download folder (defaults to the user's Downloads folder) and an **Ask where to save each file** option.
+- Command palette entries for Downloads, clearing completed downloads, and the export and import actions.
+
+### Changed
+
+- Bumped package and VSIX manifest versions to `1.2.0`.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added
@@ -52,6 +73,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Clicking the address bar or another text input returns keyboard focus from the web page.
 - The title bar icon is rendered sharply, and horizontal and vertical tab titles no longer clip Persian characters and dots.
 
-[Unreleased]: https://github.com/mehran-ghanizadeh/RustNavigator/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/mehran-ghanizadeh/RustNavigator/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/mehran-ghanizadeh/RustNavigator/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/mehran-ghanizadeh/RustNavigator/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/mehran-ghanizadeh/RustNavigator/releases/tag/v1.0.0

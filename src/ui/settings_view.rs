@@ -1,3 +1,8 @@
+use crate::core::backup::BookmarkImportMode;
+use crate::core::downloads::{
+    aggregate_progress, download_file_name, eta_seconds, format_bytes, format_eta, format_speed,
+    progress_fraction,
+};
 use crate::core::models::{
     DownloadState, IpProxyType, ProxyMode, StartupBehavior, TabLayout, ThemeMode, UiDensity,
 };
@@ -391,6 +396,106 @@ fn render_general(view: &BrowserView, cx: &mut Context<BrowserView>) -> impl Int
                     ),
             )
         })
+        .child(
+            card(p)
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(p.chrome_fg)
+                        .child("Export and import"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.muted_fg)
+                        .child("Move settings, bookmarks and per-site zoom to another system. Saved proxy passwords are never exported."),
+                )
+                .child(checkbox_row(
+                    "chk_backup_history",
+                    "Include browsing history",
+                    "Also write the browsing history into the backup file",
+                    view.backup_include_history,
+                    p,
+                    |this, cx| {
+                        this.backup_include_history = !this.backup_include_history;
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(pill_button("btn_export_backup", "Export\u{2026}", false, p, |this, cx| {
+                            this.export_backup(cx);
+                        }, cx))
+                        .child(pill_button("btn_import_backup", "Import\u{2026}", false, p, |this, cx| {
+                            this.import_backup(cx);
+                        }, cx))
+                        .child(div().w(px(8.0)))
+                        .child(pill_button("btn_export_bm_html", "Export bookmarks", false, p, |this, cx| {
+                            this.export_bookmarks_html(cx);
+                        }, cx))
+                        .child(pill_button("btn_import_bm_html", "Import bookmarks", false, p, |this, cx| {
+                            this.import_bookmarks_html(cx);
+                        }, cx)),
+                )
+                .when_some(view.pending_import.as_ref(), |this, b| {
+                    let mut lines = vec![
+                        format!("Backup from RustNavigator {}", if b.app_version.is_empty() { "(unknown version)".to_string() } else { b.app_version.clone() }),
+                        format!("Bookmarks: {}", b.bookmarks.len()),
+                        format!("Per-site zoom entries: {}", b.site_zoom.len()),
+                        format!("Settings: {}", if b.settings.is_some() { "included" } else { "not included" }),
+                    ];
+                    if let Some(h) = &b.history {
+                        lines.push(format!("History entries: {}", h.len()));
+                    }
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(p.field_bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .children(lines.into_iter().enumerate().map(|(i, l)| {
+                                div()
+                                    .text_size(px(if i == 0 { 12.5 } else { 11.5 }))
+                                    .text_color(if i == 0 { p.chrome_fg } else { p.muted_fg })
+                                    .child(l)
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .pt(px(6.0))
+                                    .child(pill_button("btn_import_merge", "Merge bookmarks", true, p, |this, cx| {
+                                        this.apply_pending_import(BookmarkImportMode::Merge, cx);
+                                    }, cx))
+                                    .child(pill_button("btn_import_replace", "Replace bookmarks", false, p, |this, cx| {
+                                        this.apply_pending_import(BookmarkImportMode::Replace, cx);
+                                    }, cx))
+                                    .child(pill_button("btn_import_cancel", "Cancel", false, p, |this, cx| {
+                                        this.cancel_pending_import(cx);
+                                    }, cx)),
+                            ),
+                    )
+                })
+                .when(!view.backup_status.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.muted_fg)
+                            .child(view.backup_status.clone()),
+                    )
+                }),
+        )
 }
 
 fn render_appearance(view: &BrowserView, cx: &mut Context<BrowserView>) -> impl IntoElement {
@@ -1469,17 +1574,119 @@ fn render_proxy(view: &BrowserView, cx: &mut Context<BrowserView>) -> impl IntoE
         )
 }
 
-fn render_downloads(view: &BrowserView, _cx: &mut Context<BrowserView>) -> impl IntoElement {
+fn small_button(
+    id: SharedString,
+    label: &'static str,
+    p: ThemePalette,
+    on_click: impl Fn(&mut BrowserView, &mut Context<BrowserView>) + 'static,
+    cx: &mut Context<BrowserView>,
+) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.field_bg)
+        .text_size(px(11.0))
+        .text_color(p.chrome_fg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.title_hover))
+        .on_click(cx.listener(move |this, _, _w, cx| on_click(this, cx)))
+        .child(label)
+        .into_any_element()
+}
+
+fn render_downloads(view: &BrowserView, cx: &mut Context<BrowserView>) -> impl IntoElement {
     let p = view.palette;
+    let folder = view.effective_download_folder_display();
+    let custom_folder = !view.settings.download_folder.trim().is_empty();
+    let has_completed = view
+        .downloads
+        .iter()
+        .any(|d| d.state == DownloadState::Completed);
+    let (active, _) = aggregate_progress(&view.downloads);
+
     div()
         .flex()
         .flex_col()
         .gap(px(14.0))
         .child(
             div()
-                .text_size(px(16.0))
-                .text_color(p.chrome_fg)
-                .child("Downloads"),
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .text_color(p.chrome_fg)
+                        .child(if active > 0 {
+                            format!("Downloads ({active} active)")
+                        } else {
+                            "Downloads".to_string()
+                        }),
+                )
+                .when(has_completed, |this| {
+                    this.child(pill_button(
+                        "btn_clear_completed",
+                        "Clear completed",
+                        false,
+                        p,
+                        |this, cx| this.clear_completed_downloads(cx),
+                        cx,
+                    ))
+                }),
+        )
+        .child(
+            card(p)
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(p.chrome_fg)
+                        .child("Download folder"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(5.0))
+                                .bg(p.field_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_size(px(11.5))
+                                .text_color(p.chrome_fg)
+                                .truncate()
+                                .child(folder),
+                        )
+                        .child(pill_button("btn_dl_folder", "Change\u{2026}", false, p, |this, cx| {
+                            this.choose_download_folder(cx);
+                        }, cx))
+                        .when(custom_folder, |this| {
+                            this.child(pill_button("btn_dl_folder_reset", "Default", false, p, |this, cx| {
+                                this.reset_download_folder(cx);
+                            }, cx))
+                        }),
+                )
+                .child(checkbox_row(
+                    "chk_ask_download",
+                    "Ask where to save each file",
+                    "Show a Save dialog before every download starts",
+                    view.settings.ask_download_location,
+                    p,
+                    |this, cx| {
+                        this.settings.ask_download_location = !this.settings.ask_download_location;
+                        this.save_and_apply_settings(cx);
+                    },
+                    cx,
+                )),
         )
         .child(
             card(p)
@@ -1492,45 +1699,84 @@ fn render_downloads(view: &BrowserView, _cx: &mut Context<BrowserView>) -> impl 
                     )
                 })
                 .children(view.downloads.iter().map(|dl| {
-                    let file_name = std::path::Path::new(&dl.result_file_path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&dl.uri)
-                        .to_string();
-                    let pct = if dl.total_bytes > 0 {
-                        ((dl.bytes_received as f64 / dl.total_bytes as f64) * 100.0)
-                            .clamp(0.0, 100.0) as f32
-                    } else if dl.state == DownloadState::Completed {
-                        100.0
+                    let id = dl.id;
+                    let file_name = download_file_name(dl);
+                    let frac = progress_fraction(dl);
+                    let pct = (frac * 100.0).round() as i32;
+                    let speed = view.download_speed_of(id);
+                    let received = format_bytes(dl.bytes_received);
+                    let size_text = if dl.total_bytes > 0 {
+                        format!("{received} / {}", format_bytes(dl.total_bytes))
                     } else {
-                        0.0
+                        received
                     };
                     let status_text = match dl.state {
-                        DownloadState::InProgress => format!(
-                            "Downloading… {:.0}% ({} / {} KB)",
-                            pct,
-                            dl.bytes_received / 1024,
-                            dl.total_bytes / 1024
-                        ),
-                        DownloadState::Completed => {
-                            format!("Completed ({} KB)", dl.bytes_received / 1024)
+                        DownloadState::InProgress => {
+                            let mut t = if dl.total_bytes > 0 {
+                                format!("{pct}%  \u{00b7}  {size_text}")
+                            } else {
+                                size_text.clone()
+                            };
+                            let sp = format_speed(speed);
+                            if !sp.is_empty() {
+                                t.push_str(&format!("  \u{00b7}  {sp}"));
+                            }
+                            if let Some(secs) = eta_seconds(dl.bytes_received, dl.total_bytes, speed) {
+                                t.push_str(&format!("  \u{00b7}  {} left", format_eta(secs)));
+                            }
+                            t
                         }
-                        DownloadState::Interrupted => "Interrupted".to_string(),
+                        DownloadState::Paused => format!("Paused  \u{00b7}  {size_text}"),
+                        DownloadState::Completed => format!("Completed  \u{00b7}  {}", format_bytes(dl.bytes_received)),
+                        DownloadState::Interrupted => format!("Interrupted  \u{00b7}  {size_text}"),
+                        DownloadState::Cancelled => format!("Cancelled  \u{00b7}  {size_text}"),
                     };
+                    let bar_color = match dl.state {
+                        DownloadState::Interrupted | DownloadState::Cancelled => p.muted_fg,
+                        _ => p.accent,
+                    };
+
+                    let mut buttons: Vec<gpui::AnyElement> = Vec::new();
+                    match dl.state {
+                        DownloadState::InProgress => {
+                            buttons.push(small_button(format!("dl_pause_{id}").into(), "Pause", p, move |this, cx| this.pause_download(id, cx), cx));
+                            buttons.push(small_button(format!("dl_cancel_{id}").into(), "Cancel", p, move |this, cx| this.cancel_download(id, cx), cx));
+                        }
+                        DownloadState::Paused => {
+                            if dl.can_resume {
+                                buttons.push(small_button(format!("dl_resume_{id}").into(), "Resume", p, move |this, cx| this.resume_download(id, cx), cx));
+                            }
+                            buttons.push(small_button(format!("dl_cancel_{id}").into(), "Cancel", p, move |this, cx| this.cancel_download(id, cx), cx));
+                        }
+                        DownloadState::Completed => {
+                            buttons.push(small_button(format!("dl_open_{id}").into(), "Open file", p, move |this, cx| this.open_download_file(id, cx), cx));
+                            buttons.push(small_button(format!("dl_folder_{id}").into(), "Show in folder", p, move |this, cx| this.show_download_in_folder(id, cx), cx));
+                        }
+                        DownloadState::Interrupted | DownloadState::Cancelled => {
+                            if dl.state == DownloadState::Interrupted && dl.can_resume {
+                                buttons.push(small_button(format!("dl_resume_{id}").into(), "Resume", p, move |this, cx| this.resume_download(id, cx), cx));
+                            }
+                            buttons.push(small_button(format!("dl_retry_{id}").into(), "Retry", p, move |this, cx| this.retry_download(id, cx), cx));
+                        }
+                    }
+                    buttons.push(small_button(format!("dl_remove_{id}").into(), "Remove", p, move |this, cx| this.remove_download(id, cx), cx));
 
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
-                        .py(px(6.0))
+                        .py(px(8.0))
                         .border_b_1()
                         .border_color(p.border)
                         .child(
                             div()
                                 .flex()
                                 .justify_between()
+                                .gap(px(10.0))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
                                         .text_size(px(12.5))
                                         .text_color(p.chrome_fg)
                                         .truncate()
@@ -1538,6 +1784,7 @@ fn render_downloads(view: &BrowserView, _cx: &mut Context<BrowserView>) -> impl 
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_size(px(11.0))
                                         .text_color(p.muted_fg)
                                         .child(status_text),
@@ -1550,12 +1797,24 @@ fn render_downloads(view: &BrowserView, _cx: &mut Context<BrowserView>) -> impl 
                                 .rounded(px(2.0))
                                 .bg(p.field_bg)
                                 .overflow_hidden()
+                                .child(div().h_full().w(gpui::relative(frac)).bg(bar_color)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
                                 .child(
                                     div()
-                                        .h_full()
-                                        .w(gpui::relative(pct / 100.0))
-                                        .bg(p.accent),
-                                ),
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(10.5))
+                                        .text_color(p.muted_fg)
+                                        .truncate()
+                                        .child(dl.uri.clone()),
+                                )
+                                .child(div().flex().items_center().gap(px(6.0)).children(buttons)),
                         )
                 })),
         )

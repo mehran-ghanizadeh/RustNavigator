@@ -8,6 +8,7 @@ use crate::webview::{http_flow_proxy, pull_to_refresh};
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -21,6 +22,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
     COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
@@ -100,6 +103,8 @@ pub enum WebViewEvent {
         bytes_received: i64,
         total_bytes: i64,
         state: DownloadState,
+        can_resume: bool,
+        result_path: String,
     },
     ProxyStatus(String),
     ProxyResponseReady {
@@ -135,6 +140,95 @@ pub enum WebViewShortcut {
     ZoomOut,
     ZoomReset,
     DevTools,
+    CommandPalette,
+    Downloads,
+}
+
+thread_local! {
+    /// Live download operations keyed by download id (UI thread only).
+    static DOWNLOAD_OPS: RefCell<HashMap<u64, ICoreWebView2DownloadOperation>> =
+        RefCell::new(HashMap::new());
+}
+
+fn read_download_state(
+    op: &ICoreWebView2DownloadOperation,
+) -> (i64, i64, DownloadState, bool, String) {
+    let mut recv = 0i64;
+    let mut tot = 0i64;
+    let _ = unsafe { op.BytesReceived(&mut recv) };
+    let _ = unsafe { op.TotalBytesToReceive(&mut tot) };
+    let mut st = COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED;
+    let _ = unsafe { op.State(&mut st) };
+    let mut can = windows::core::BOOL(0);
+    let _ = unsafe { op.CanResume(&mut can) };
+    let mut path_pw = PWSTR::null();
+    let path = if unsafe { op.ResultFilePath(&mut path_pw) }.is_ok() {
+        take_pwstr(path_pw)
+    } else {
+        String::new()
+    };
+    let mapped = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+        DownloadState::Completed
+    } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+        let mut reason = Default::default();
+        let _ = unsafe { op.InterruptReason(&mut reason) };
+        if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
+            DownloadState::Paused
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+            DownloadState::Cancelled
+        } else {
+            DownloadState::Interrupted
+        }
+    } else {
+        DownloadState::InProgress
+    };
+    (recv, tot, mapped, can.as_bool(), path)
+}
+
+fn send_download_update(tx: &Sender<WebViewEvent>, id: u64, op: &ICoreWebView2DownloadOperation) {
+    let (recv, tot, state, can_resume, result_path) = read_download_state(op);
+    let _ = tx.send(WebViewEvent::DownloadUpdated {
+        id,
+        bytes_received: recv,
+        total_bytes: tot,
+        state,
+        can_resume,
+        result_path,
+    });
+}
+
+/// Picks a non-existing path in `folder` based on the suggested file name.
+fn unique_download_path(folder: &std::path::Path, suggested: &str) -> std::path::PathBuf {
+    let name = std::path::Path::new(suggested)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "download".to_string());
+    let candidate = folder.join(&name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = std::path::Path::new(&name);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.clone());
+    let ext = p.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    for i in 1..1000 {
+        let c = folder.join(format!("{stem} ({i}){ext}"));
+        if !c.exists() {
+            return c;
+        }
+    }
+    candidate
+}
+
+/// Effective download folder from settings, defaulting to the user's Downloads folder.
+pub fn effective_download_folder(settings: &AppSettings) -> std::path::PathBuf {
+    let custom = settings.download_folder.trim();
+    if !custom.is_empty() {
+        return std::path::PathBuf::from(custom);
+    }
+    dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
 #[derive(Clone)]
@@ -396,6 +490,8 @@ impl WebViewManager {
                                 (true, false, 0x30 | 0x60) => Some(WebViewShortcut::ZoomReset), // Ctrl+0
                                 (false, false, 0x7B) => Some(WebViewShortcut::DevTools), // F12
                                 (true, true, 0x49) => Some(WebViewShortcut::DevTools), // Ctrl+Shift+I
+                                (true, true, 0x50) => Some(WebViewShortcut::CommandPalette), // Ctrl+Shift+P
+                                (true, false, 0x4A) => Some(WebViewShortcut::Downloads), // Ctrl+J
                                 _ => None,
                             };
                             if let Some(sc) = shortcut {
@@ -919,6 +1015,8 @@ impl WebViewManager {
         if let Ok(core4) = core.cast::<ICoreWebView2_4>() {
             let tx = tx.clone();
             let next_dl_id = next_dl_id.clone();
+            let dl_settings = settings_rc.clone();
+            let dl_parent: Option<HWND> = None;
             let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else {
                     return Ok(());
@@ -926,6 +1024,53 @@ impl WebViewManager {
                 let Ok(op) = (unsafe { args.DownloadOperation() }) else {
                     return Ok(());
                 };
+
+                let mut path_pw = PWSTR::null();
+                let mut result_path = if unsafe { args.ResultFilePath(&mut path_pw) }.is_ok() {
+                    take_pwstr(path_pw)
+                } else {
+                    String::new()
+                };
+
+                // Apply the configured download folder and optionally ask where to save.
+                let (folder, ask) = {
+                    let st = dl_settings.lock();
+                    (effective_download_folder(&st), st.ask_download_location)
+                };
+                let _ = std::fs::create_dir_all(&folder);
+                let mut target = unique_download_path(&folder, &result_path);
+                if ask {
+                    let suggested = target
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let ext = target
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "*".to_string());
+                    match win32::save_file_dialog(
+                        dl_parent,
+                        "Save download as",
+                        &suggested,
+                        &format!("{ext} file (*.{ext})"),
+                        &ext,
+                    ) {
+                        Some(chosen) => target = chosen,
+                        None => {
+                            let _ = unsafe { args.SetCancel(true) };
+                            return Ok(());
+                        }
+                    }
+                }
+                let target_str = target.to_string_lossy().to_string();
+                if !target_str.is_empty() && target_str != result_path {
+                    let wide = HSTRING::from(target_str.as_str());
+                    if unsafe { args.SetResultFilePath(PCWSTR(wide.as_ptr())) }.is_ok() {
+                        result_path = target_str;
+                    }
+                }
+                let _ = unsafe { args.SetHandled(true) };
+
                 let dl_id = {
                     let mut g = next_dl_id.lock();
                     let id = *g;
@@ -938,14 +1083,10 @@ impl WebViewManager {
                 } else {
                     String::new()
                 };
-                let mut path_pw = PWSTR::null();
-                let result_path = if unsafe { args.ResultFilePath(&mut path_pw) }.is_ok() {
-                    take_pwstr(path_pw)
-                } else {
-                    String::new()
-                };
                 let mut total = 0i64;
                 let _ = unsafe { op.TotalBytesToReceive(&mut total) };
+
+                DOWNLOAD_OPS.with(|m| m.borrow_mut().insert(dl_id, op.clone()));
 
                 let _ = tx.send(WebViewEvent::DownloadStarted {
                     id: dl_id,
@@ -960,16 +1101,7 @@ impl WebViewManager {
                 let bytes_h = BytesReceivedChangedEventHandler::create(Box::new(
                     move |op_opt: Option<ICoreWebView2DownloadOperation>, _| {
                         if let Some(op) = op_opt {
-                            let mut recv = 0i64;
-                            let mut tot = 0i64;
-                            let _ = unsafe { op.BytesReceived(&mut recv) };
-                            let _ = unsafe { op.TotalBytesToReceive(&mut tot) };
-                            let _ = tx_prog.send(WebViewEvent::DownloadUpdated {
-                                id: dl_id,
-                                bytes_received: recv,
-                                total_bytes: tot,
-                                state: DownloadState::InProgress,
-                            });
+                            send_download_update(&tx_prog, dl_id, &op);
                         }
                         Ok(())
                     },
@@ -981,25 +1113,7 @@ impl WebViewManager {
                 let state_h = StateChangedEventHandler::create(Box::new(
                     move |op_opt: Option<ICoreWebView2DownloadOperation>, _| {
                         if let Some(op) = op_opt {
-                            let mut recv = 0i64;
-                            let mut tot = 0i64;
-                            let _ = unsafe { op.BytesReceived(&mut recv) };
-                            let _ = unsafe { op.TotalBytesToReceive(&mut tot) };
-                            let mut st = COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED;
-                            let _ = unsafe { op.State(&mut st) };
-                            let mapped = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                                DownloadState::Completed
-                            } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                                DownloadState::Interrupted
-                            } else {
-                                DownloadState::InProgress
-                            };
-                            let _ = tx_state.send(WebViewEvent::DownloadUpdated {
-                                id: dl_id,
-                                bytes_received: recv,
-                                total_bytes: tot,
-                                state: mapped,
-                            });
+                            send_download_update(&tx_state, dl_id, &op);
                         }
                         Ok(())
                     },
@@ -1483,6 +1597,74 @@ impl WebViewManager {
                 }
             }
         }
+    }
+
+    fn with_download_op(id: u64, f: impl FnOnce(&ICoreWebView2DownloadOperation)) -> bool {
+        DOWNLOAD_OPS.with(|m| {
+            let map = m.borrow();
+            if let Some(op) = map.get(&id) {
+                f(op);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub fn pause_download(&self, id: u64) -> bool {
+        Self::with_download_op(id, |op| {
+            let _ = unsafe { op.Pause() };
+        })
+    }
+
+    pub fn resume_download(&self, id: u64) -> bool {
+        Self::with_download_op(id, |op| {
+            let _ = unsafe { op.Resume() };
+        })
+    }
+
+    pub fn cancel_download(&self, id: u64) -> bool {
+        Self::with_download_op(id, |op| {
+            let _ = unsafe { op.Cancel() };
+        })
+    }
+
+    pub fn download_can_resume(&self, id: u64) -> bool {
+        let mut can = false;
+        Self::with_download_op(id, |op| {
+            let mut b = windows::core::BOOL(0);
+            let _ = unsafe { op.CanResume(&mut b) };
+            can = b.as_bool();
+        });
+        can
+    }
+
+    /// Reserves a download id range above ids already stored on disk.
+    pub fn ensure_download_ids_above(&self, max_id: u64) {
+        let mut g = self.next_download_id.lock();
+        if *g <= max_id {
+            *g = max_id + 1;
+        }
+    }
+
+    /// Starts the download again by navigating the active tab (or any tab) to its URI.
+    pub fn retry_download(&self, uri: &str) -> bool {
+        let tab = {
+            let active = *self.active_tab_id.lock();
+            let tabs = self.tabs.lock();
+            active
+                .filter(|id| tabs.contains_key(id))
+                .or_else(|| tabs.keys().next().copied())
+        };
+        let Some(tab_id) = tab else {
+            return false;
+        };
+        let tabs = self.tabs.lock();
+        if let Some(tv) = tabs.get(&tab_id) {
+            let wide = HSTRING::from(uri);
+            return unsafe { tv.core.Navigate(PCWSTR(wide.as_ptr())) }.is_ok();
+        }
+        false
     }
 
     pub fn navigate(&self, tab_id: u64, url: &str) {
